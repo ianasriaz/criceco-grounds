@@ -1,0 +1,174 @@
+{
+  "info": {
+    "_postman_id": "criceco-grounds-api-v1",
+    "name": "CricEco Ground Management & Partner Sync API (v1)",
+    "description": "Complete Postman collection for Public Discovery, Partner Sync (CricEco Flutter App), Ground Owner Portal, CricEco Admin Console, and Internal Workers.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:4000/api/v1" },
+    { "key": "clientId", "value": "criceco-mobile-app" },
+    { "key": "apiKey", "value": "REPLACE_WITH_ADMIN_ISSUED_API_KEY" },
+    { "key": "bearerToken", "value": "REPLACE_WITH_COGNITO_ID_TOKEN" },
+    { "key": "internalJobSecret", "value": "dev-internal-job-secret-change-in-prod" },
+    { "key": "groundId", "value": "" },
+    { "key": "bookingId", "value": "" },
+    { "key": "bookingCode", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "1. Health & Public Discovery",
+      "item": [
+        {
+          "name": "Health Check",
+          "request": { "method": "GET", "url": "{{baseUrl}}/health" }
+        },
+        {
+          "name": "Search Pakistan Cities",
+          "request": { "method": "GET", "url": "{{baseUrl}}/public/cities?q=lahore&limit=10" }
+        },
+        {
+          "name": "Browse Active Grounds",
+          "request": { "method": "GET", "url": "{{baseUrl}}/public/grounds" }
+        },
+        {
+          "name": "Get Ground Details",
+          "request": { "method": "GET", "url": "{{baseUrl}}/public/grounds/{{groundId}}" }
+        },
+        {
+          "name": "Get Month Availability",
+          "request": { "method": "GET", "url": "{{baseUrl}}/public/grounds/{{groundId}}/availability?month=2026-12" }
+        },
+        {
+          "name": "Get Day Live Slots",
+          "request": { "method": "GET", "url": "{{baseUrl}}/public/grounds/{{groundId}}/slots?date=2026-12-12" }
+        }
+      ]
+    },
+    {
+      "name": "2. Partner Sync API (CricEco Mobile App)",
+      "item": [
+        {
+          "name": "Hold Slot (30-min atomic lock)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Client-Id", "value": "{{clientId}}" },
+              { "key": "X-API-Key", "value": "{{apiKey}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"groundId\": \"{{groundId}}\",\n  \"slotDate\": \"2026-12-12\",\n  \"startTime\": \"18:30\",\n  \"endTime\": \"21:30\",\n  \"externalRefId\": \"match_1001\",\n  \"customer\": {\n    \"name\": \"Captain Name\",\n    \"phone\": \"0300-1234567\",\n    \"email\": \"captain@example.com\",\n    \"clubName\": \"Club XI\"\n  }\n}"
+            },
+            "url": "{{baseUrl}}/integration/bookings/hold"
+          }
+        },
+        {
+          "name": "Presign Receipt Upload (Private S3)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Client-Id", "value": "{{clientId}}" },
+              { "key": "X-API-Key", "value": "{{apiKey}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{ \"contentType\": \"image/jpeg\" }" },
+            "url": "{{baseUrl}}/integration/bookings/{{bookingId}}/receipt-presign"
+          }
+        },
+        {
+          "name": "Submit Payment Proof",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Client-Id", "value": "{{clientId}}" },
+              { "key": "X-API-Key", "value": "{{apiKey}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"paymentMethod\": \"jazzcash\",\n  \"transactionId\": \"JC-UNIQUE-0001\",\n  \"receiptS3Key\": \"receipts/{{bookingId}}/proof.jpg\",\n  \"claimedAmountPkr\": 4500\n}"
+            },
+            "url": "{{baseUrl}}/integration/bookings/{{bookingId}}/submit-payment"
+          }
+        },
+        {
+          "name": "Get Booking Status",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Client-Id", "value": "{{clientId}}" },
+              { "key": "X-API-Key", "value": "{{apiKey}}" }
+            ],
+            "url": "{{baseUrl}}/integration/bookings/{{bookingId}}"
+          }
+        },
+        {
+          "name": "Cancel Booking",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Client-Id", "value": "{{clientId}}" },
+              { "key": "X-API-Key", "value": "{{apiKey}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{ \"reason\": \"Match cancelled by captain\" }" },
+            "url": "{{baseUrl}}/integration/bookings/{{bookingId}}/cancel"
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Auth, Owner & Admin Portals",
+      "item": [
+        {
+          "name": "Cognito Sign In",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{ \"email\": \"\", \"password\": \"\" }" },
+            "url": "{{baseUrl}}/auth/login"
+          }
+        },
+        {
+          "name": "Owner Dashboard",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{bearerToken}}" }],
+            "url": "{{baseUrl}}/owner/dashboard"
+          }
+        },
+        {
+          "name": "Admin Overview",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{bearerToken}}" }],
+            "url": "{{baseUrl}}/admin/overview"
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Internal Worker Jobs",
+      "item": [
+        {
+          "name": "Expire Stale Holds & Approvals",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "X-Internal-Job-Secret", "value": "{{internalJobSecret}}" }],
+            "url": "{{baseUrl}}/internal/jobs/expire-stale"
+          }
+        },
+        {
+          "name": "Dispatch Outbox Emails & Webhooks",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "X-Internal-Job-Secret", "value": "{{internalJobSecret}}" }],
+            "url": "{{baseUrl}}/internal/jobs/dispatch-outbox"
+          }
+        }
+      ]
+    }
+  ]
+}

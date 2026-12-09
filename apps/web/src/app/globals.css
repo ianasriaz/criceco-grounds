@@ -1,0 +1,105 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: "Manrope", system-ui, -apple-system, sans-serif;
+  --font-display: "Sora", system-ui, -apple-system, sans-serif;
+}
+
+:root {
+  --font-manrope: "Manrope", system-ui, -apple-system, sans-serif;
+  --font-sora: "Sora", system-ui, -apple-system, sans-serif;
+  /* Reference CricEco Palette (1:1 from criceco/lib/app/theme/tokens.dart) */
+  --ce-deep: #092328;
+  --ce-teal: #12544f;
+  --ce-teal-pressed: #0e4642;
+  --ce-primary-600: #1b6b58;
+  --ce-green: #3a9a72;
+  --ce-sage: #8bbb92;
+  --ce-mint: #e3ece6;
+  --ce-mint2: #d2e0d6;
+
+  /* Surfaces */
+  --ce-bg: #f3f7f5;
+  --ce-surface: #ffffff;
+  --ce-surface-alt: #f7faf8;
+  --ce-hairline: #eef3ef;
+
+  /* Ink */
+  --ce-ink: #092328;
+  --ce-ink2: #24403d;
+  --ce-ink-soft: #41605b;
+  --ce-muted: #5b716d;
+  --ce-muted2: #8a9c98;
+
+  /* Lines */
+  --ce-line: #e0eae3;
+  --ce-line2: #d5e3da;
+  --ce-dashed: #c9d8ce;
+
+  /* Semantic Status */
+  --ce-red: #c43b2f;
+  --ce-red-soft: #fbeae7;
+  --ce-red-border: #efcfcb;
+  --ce-amber: #b7791f;
+  --ce-amber-soft: #fdf3e2;
+  --ce-amber-ink: #8a5f12;
+  --ce-blue: #2563a8;
+  --ce-blue-soft: #e9f1fb;
+  --ce-violet: #7c4dba;
+  --ce-history-soft: #eef4f1;
+
+  /* Hold Countdown */
+  --ce-countdown-top: #fdf3e2;
+  --ce-countdown-bottom: #f7e3bb;
+  --ce-countdown-border: #f0d9a8;
+  --ce-countdown-ink: #6e4a0f;
+
+  /* Semantic Aliases */
+  --ce-brand-primary: var(--ce-teal);
+  --ce-border: var(--ce-line);
+  --ce-input-border: var(--ce-line2);
+  --ce-ink-muted: var(--ce-muted);
+  --ce-bg-alt: var(--ce-surface-alt);
+  --ce-mint-2: var(--ce-mint2);
+}
+
+.ce-brand-gradient {
+  background: linear-gradient(135deg, #092328 0%, #12544f 62%, #3a9a72 100%);
+}
+
+.ce-stadium-overlay {
+  background: linear-gradient(
+    180deg,
+    rgba(9, 35, 40, 0.72) 0%,
+    rgba(9, 35, 40, 0.62) 45%,
+    rgba(18, 84, 79, 0.92) 100%
+  );
+}
+
+.ce-glass-panel {
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.ce-glass-panel-emphasis {
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.ce-countdown-box {
+  background: linear-gradient(180deg, var(--ce-countdown-top) 0%, var(--ce-countdown-bottom) 100%);
+  border: 1px solid var(--ce-countdown-border);
+  color: var(--ce-countdown-ink);
+}
+
+.ce-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.ce-hero-shadow {
+  box-shadow: 0 16px 34px -16px rgba(9, 35, 40, 0.5);
+}

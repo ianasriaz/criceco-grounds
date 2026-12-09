@@ -1,0 +1,24 @@
+{
+  "name": "@criceco/infra",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AWS CDK Infrastructure as Code for CricEco Ground Management Platform",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "synth": "tsc -p tsconfig.json && cdk synth --profile criceco -q",
+    "diff": "tsc -p tsconfig.json && cdk diff --profile criceco",
+    "deploy": "tsc -p tsconfig.json && cdk deploy --profile criceco",
+    "bootstrap": "cdk bootstrap aws://855735869000/us-east-1 --profile criceco"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "^2.278.0",
+    "constructs": "^10.8.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "aws-cdk": "2.1149.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.8.2"
+  }
+}

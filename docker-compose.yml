@@ -1,0 +1,23 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: criceco-grounds-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-criceco}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-criceco_dev_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-criceco_grounds}
+      TZ: Asia/Karachi
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - criceco_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-criceco} -d ${POSTGRES_DB:-criceco_grounds}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  criceco_pg_data:
+    driver: local

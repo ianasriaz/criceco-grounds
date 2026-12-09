@@ -1,0 +1,30 @@
+{
+  "name": "criceco-ground-system",
+  "version": "0.1.0",
+  "private": true,
+  "description": "CricEco Ground Management & Booking Platform — Standalone AWS Microservice & Web Portals",
+  "workspaces": [
+    "packages/*",
+    "apps/*",
+    "infra/*"
+  ],
+  "scripts": {
+    "dev:api": "npm run dev --workspace=@criceco/api",
+    "dev:web": "npm run dev --workspace=@criceco/web",
+    "build": "npm run build --workspace=@criceco/shared && npm run build --workspace=@criceco/api && npm run build --workspace=@criceco/web",
+    "test": "npm run test --workspace=@criceco/shared && npm run test --workspace=@criceco/api",
+    "typecheck": "npm run typecheck --workspace=@criceco/shared && npm run typecheck --workspace=@criceco/api && npm run typecheck --workspace=@criceco/web && npm run typecheck --workspace=@criceco/infra",
+    "db:up": "docker compose up -d postgres",
+    "db:down": "docker compose down",
+    "db:migrate": "npm run prisma:migrate --workspace=@criceco/api",
+    "db:seed": "npm run prisma:seed --workspace=@criceco/api",
+    "infra:synth": "npm run synth --workspace=@criceco/infra",
+    "infra:diff": "npm run diff --workspace=@criceco/infra",
+    "infra:deploy": "npm run deploy --workspace=@criceco/infra",
+    "aws:db:stop": "aws rds stop-db-instance --db-instance-identifier criceco-grounds-dev --region us-east-1 --profile criceco",
+    "aws:db:start": "aws rds start-db-instance --db-instance-identifier criceco-grounds-dev --region us-east-1 --profile criceco",
+    "aws:db:status": "aws rds describe-db-instances --db-instance-identifier criceco-grounds-dev --region us-east-1 --profile criceco --query \"DBInstances[0].{Status:DBInstanceStatus,Endpoint:Endpoint.Address,Port:Endpoint.Port,Class:DBInstanceClass}\"",
+    "aws:pause": "powershell -ExecutionPolicy Bypass -File scripts/aws-pause.ps1",
+    "aws:resume": "powershell -ExecutionPolicy Bypass -File scripts/aws-resume.ps1"
+  }
+}

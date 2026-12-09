@@ -1,0 +1,270 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model City {
+  id           Int      @id @default(autoincrement())
+  geonamesId   Int      @unique @map("geonames_id")
+  name         String
+  qualifier    String?
+  province     String
+  kind         String   @default("city")
+  searchKey    String   @map("search_key")
+  featuredRank Int?     @map("featured_rank")
+  latitude     Float?
+  longitude    Float?
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  applications GroundOwnerApplication[]
+  grounds      Ground[]
+
+  @@index([searchKey])
+  @@index([featuredRank])
+  @@map("cities")
+}
+
+model ApiClient {
+  id               String    @id @default(uuid()) @db.Uuid
+  name             String
+  clientId         String    @unique @map("client_id")
+  apiKeyHash       String    @map("api_key_hash")
+  webhookUrl       String?   @map("webhook_url")
+  webhookSecretEnc String?   @map("webhook_secret_enc")
+  status           String    @default("active")
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  revokedAt        DateTime? @map("revoked_at") @db.Timestamptz
+
+  bookings     Booking[]
+  outboxEvents OutboxEvent[]
+
+  @@map("api_clients")
+}
+
+model GroundOwnerApplication {
+  id            String    @id @default(uuid()) @db.Uuid
+  trackingCode  String    @unique @map("tracking_code")
+  applicantName String    @map("applicant_name")
+  email         String
+  phone         String
+  cnicNumber    String    @map("cnic_number")
+  groundName    String    @map("ground_name")
+  cityId        Int       @map("city_id")
+  address       String
+  documentS3Key String?   @map("document_s3_key")
+  status        String    @default("pending")
+  reviewNotes   String?   @map("review_notes")
+  reviewedBySub String?   @map("reviewed_by_sub")
+  reviewedAt    DateTime? @map("reviewed_at") @db.Timestamptz
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  city  City         @relation(fields: [cityId], references: [id], onDelete: Restrict)
+  owner GroundOwner?
+
+  @@index([status, createdAt])
+  @@index([email])
+  @@map("ground_owner_applications")
+}
+
+model GroundOwner {
+  id              String   @id @default(uuid()) @db.Uuid
+  applicationId   String?  @unique @map("application_id") @db.Uuid
+  cognitoSub      String   @unique @map("cognito_sub")
+  fullName        String   @map("full_name")
+  email           String   @unique
+  phone           String
+  paymentAccounts Json     @default("[]") @map("payment_accounts")
+  status          String   @default("active")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  application       GroundOwnerApplication? @relation(fields: [applicationId], references: [id], onDelete: SetNull)
+  grounds           Ground[]
+  commissionEntries CommissionLedger[]
+
+  @@map("ground_owners")
+}
+
+model Ground {
+  id                   String   @id @default(uuid()) @db.Uuid
+  ownerId              String   @map("owner_id") @db.Uuid
+  name                 String
+  cityId               Int      @map("city_id")
+  area                 String
+  address              String
+  latitude             Float?
+  longitude            Float?
+  pitchType            String   @default("turf") @map("pitch_type")
+  boundaryLength       String   @default("65m") @map("boundary_length")
+  outfieldRadius       String   @default("45m") @map("outfield_radius")
+  practiceNets         Int      @default(2) @map("practice_nets")
+  amenities            String[] @default([])
+  defaultHourlyRatePkr Int      @map("default_hourly_rate_pkr")
+  paymentPolicy        String   @default("partial_advance") @map("payment_policy")
+  advancePercent       Int      @default(30) @map("advance_percent")
+  status               String   @default("draft")
+  ratingAvg            Decimal  @default(0) @map("rating_avg") @db.Decimal(3, 2)
+  reviewCount          Int      @default(0) @map("review_count")
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt            DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  owner         GroundOwner    @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  city          City           @relation(fields: [cityId], references: [id], onDelete: Restrict)
+  photos        GroundPhoto[]
+  slotTemplates SlotTemplate[]
+  slotOverrides SlotOverride[]
+  bookings      Booking[]
+
+  @@index([cityId, status])
+  @@index([ownerId])
+  @@map("grounds")
+}
+
+model GroundPhoto {
+  id        String   @id @default(uuid()) @db.Uuid
+  groundId  String   @map("ground_id") @db.Uuid
+  s3Key     String   @map("s3_key")
+  isCover   Boolean  @default(false) @map("is_cover")
+  sortOrder Int      @default(0) @map("sort_order")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  ground Ground @relation(fields: [groundId], references: [id], onDelete: Cascade)
+
+  @@index([groundId, sortOrder])
+  @@map("ground_photos")
+}
+
+model SlotTemplate {
+  id        String   @id @default(uuid()) @db.Uuid
+  groundId  String   @map("ground_id") @db.Uuid
+  dayOfWeek Int      @map("day_of_week") @db.SmallInt
+  startTime String   @map("start_time")
+  endTime   String   @map("end_time")
+  pricePkr  Int      @map("price_pkr")
+  label     String
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  ground Ground @relation(fields: [groundId], references: [id], onDelete: Cascade)
+
+  @@unique([groundId, dayOfWeek, startTime, endTime])
+  @@index([groundId, dayOfWeek, isActive])
+  @@map("slot_templates")
+}
+
+model SlotOverride {
+  id               String   @id @default(uuid()) @db.Uuid
+  groundId         String   @map("ground_id") @db.Uuid
+  slotDate         DateTime @map("slot_date") @db.Date
+  startTime        String   @map("start_time")
+  endTime          String   @map("end_time")
+  overrideType     String   @map("override_type")
+  overridePricePkr Int?     @map("override_price_pkr")
+  reason           String?
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  ground Ground @relation(fields: [groundId], references: [id], onDelete: Cascade)
+
+  @@index([groundId, slotDate])
+  @@map("slot_overrides")
+}
+
+model Booking {
+  id                 String    @id @default(uuid()) @db.Uuid
+  bookingCode        String    @unique @map("booking_code")
+  groundId           String    @map("ground_id") @db.Uuid
+  apiClientId        String?   @map("api_client_id") @db.Uuid
+  source             String
+  externalRefId      String?   @map("external_ref_id")
+  status             String    @default("held")
+  slotDate           DateTime  @map("slot_date") @db.Date
+  slotStart          DateTime  @map("slot_start") @db.Timestamptz
+  slotEnd            DateTime  @map("slot_end") @db.Timestamptz
+  totalPricePkr      Int       @map("total_price_pkr")
+  requiredAdvancePkr Int       @map("required_advance_pkr")
+  verifiedPaidPkr    Int       @default(0) @map("verified_paid_pkr")
+  balanceDuePkr      Int       @map("balance_due_pkr")
+  paymentStatus      String    @default("unpaid") @map("payment_status")
+  customerSnapshot   Json      @map("customer_snapshot")
+  holdExpiresAt      DateTime? @map("hold_expires_at") @db.Timestamptz
+  approvalDeadline   DateTime? @map("approval_deadline") @db.Timestamptz
+  rejectionReason    String?   @map("rejection_reason")
+  cancellationReason String?   @map("cancellation_reason")
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  ground          Ground                @relation(fields: [groundId], references: [id], onDelete: Restrict)
+  apiClient       ApiClient?            @relation(fields: [apiClientId], references: [id], onDelete: SetNull)
+  paymentProofs   BookingPaymentProof[]
+  commissionEntry CommissionLedger?
+
+  @@index([groundId, slotDate, status])
+  @@index([status, holdExpiresAt])
+  @@index([status, approvalDeadline])
+  @@index([externalRefId])
+  @@map("bookings")
+}
+
+model BookingPaymentProof {
+  id                 String    @id @default(uuid()) @db.Uuid
+  bookingId          String    @map("booking_id") @db.Uuid
+  paymentMethod      String    @map("payment_method")
+  transactionId      String?   @map("transaction_id")
+  receiptS3Key       String?   @map("receipt_s3_key")
+  claimedAmountPkr   Int       @map("claimed_amount_pkr")
+  verificationStatus String    @default("pending") @map("verification_status")
+  verifiedByOwnerSub String?   @map("verified_by_owner_sub")
+  verifiedAt         DateTime? @map("verified_at") @db.Timestamptz
+  notes              String?
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@index([bookingId])
+  @@map("booking_payment_proofs")
+}
+
+model CommissionLedger {
+  id                  String    @id @default(uuid()) @db.Uuid
+  groundOwnerId       String    @map("ground_owner_id") @db.Uuid
+  bookingId           String    @unique @map("booking_id") @db.Uuid
+  grossAmountPkr      Int       @map("gross_amount_pkr")
+  commissionRateBps   Int       @map("commission_rate_bps")
+  commissionAmountPkr Int       @map("commission_amount_pkr")
+  settlementStatus    String    @default("unbilled") @map("settlement_status")
+  statementMonth      String    @map("statement_month")
+  paidAt              DateTime? @map("paid_at") @db.Timestamptz
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  owner   GroundOwner @relation(fields: [groundOwnerId], references: [id], onDelete: Restrict)
+  booking Booking     @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+
+  @@index([groundOwnerId, statementMonth, settlementStatus])
+  @@map("commission_ledger")
+}
+
+model OutboxEvent {
+  id          String    @id @default(uuid()) @db.Uuid
+  eventType   String    @map("event_type")
+  targetType  String    @map("target_type")
+  apiClientId String?   @map("api_client_id") @db.Uuid
+  payloadJson Json      @map("payload_json")
+  status      String    @default("pending")
+  attempts    Int       @default(0)
+  nextRetryAt DateTime  @default(now()) @map("next_retry_at") @db.Timestamptz
+  lastError   String?   @map("last_error")
+  deliveredAt DateTime? @map("delivered_at") @db.Timestamptz
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  apiClient ApiClient? @relation(fields: [apiClientId], references: [id], onDelete: SetNull)
+
+  @@index([status, nextRetryAt])
+  @@map("outbox_events")
+}
