@@ -1,4 +1,4 @@
-# Pauses paid AWS dev compute resources (RDS + App Runner if deployed) to save credits when not coding.
+# Pauses paid AWS dev compute resources (ECS Fargate tasks -> 0 + RDS stop) to save credits.
 param(
   [string]$Region = "us-east-1",
   [string]$Profile = "criceco"
@@ -6,13 +6,10 @@ param(
 
 $ErrorActionPreference = "Continue"
 
-Write-Host "Stopping RDS PostgreSQL 17 instance criceco-grounds-dev..."
-aws rds stop-db-instance --db-instance-identifier criceco-grounds-dev --region $Region --profile $Profile | Out-Null
+Write-Host "Scaling ECS Fargate service criceco-grounds-dev-api to 0 tasks..."
+aws ecs update-service --cluster criceco-grounds-dev-cluster --service criceco-grounds-dev-api --desired-count 0 --region $Region --profile $Profile 2>$null | Out-Null
 
-$svcArn = aws apprunner list-services --region $Region --profile $Profile --query "ServiceSummaryList[?ServiceName=='criceco-grounds-dev-api'].ServiceArn | [0]" --output text 2>$null
-if ($svcArn -and $svcArn -ne "None") {
-  Write-Host "Pausing App Runner service criceco-grounds-dev-api..."
-  aws apprunner pause-service --service-arn $svcArn --region $Region --profile $Profile | Out-Null
-}
+Write-Host "Stopping RDS PostgreSQL 17 instance criceco-grounds-dev..."
+aws rds stop-db-instance --db-instance-identifier criceco-grounds-dev --region $Region --profile $Profile 2>$null | Out-Null
 
 Write-Host "Pause requested. Note: AWS auto-restarts stopped RDS instances after 7 days."

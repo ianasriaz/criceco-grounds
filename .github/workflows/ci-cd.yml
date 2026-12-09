@@ -21,6 +21,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - run: npm run build --workspace=@criceco/shared
       - run: npm run prisma:generate --workspace=@criceco/api
       - run: npm test
       - run: npm run typecheck
@@ -29,8 +30,8 @@ jobs:
         working-directory: infra/cdk
         run: npm run build && npx cdk synth --no-lookups -q
 
-  deploy-api-ecr:
-    name: Build & Push API Container to AWS ECR
+  deploy-api-ecs:
+    name: Build, Push ECR & Deploy ECS Fargate API
     needs: verify
     if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.AWS_DEPLOY_ROLE_ARN != ''
     runs-on: ubuntu-latest
@@ -51,3 +52,15 @@ jobs:
           docker build -f apps/api/Dockerfile -t $ECR_REGISTRY/$ECR_REPO:$IMAGE_TAG -t $ECR_REGISTRY/$ECR_REPO:latest .
           docker push $ECR_REGISTRY/$ECR_REPO:$IMAGE_TAG
           docker push $ECR_REGISTRY/$ECR_REPO:latest
+      - name: Deploy ECS Fargate Service
+        run: |
+          aws ecs update-service \
+            --cluster criceco-grounds-dev-cluster \
+            --service criceco-grounds-dev-api \
+            --desired-count 1 \
+            --force-new-deployment \
+            --region us-east-1
+          aws ecs wait services-stable \
+            --cluster criceco-grounds-dev-cluster \
+            --services criceco-grounds-dev-api \
+            --region us-east-1

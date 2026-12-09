@@ -1,15 +1,19 @@
 import * as cdk from 'aws-cdk-lib';
-import { CricEcoAppRunnerStack } from '../lib/app-runner-stack';
 import { CricEcoCoreServicesStack } from '../lib/core-services-stack';
 import { CricEcoDatabaseStack } from '../lib/database-stack';
+import { CricEcoApiStack } from '../lib/ecs-api-stack';
 
 const app = new cdk.App();
 
 const account = process.env.CDK_DEFAULT_ACCOUNT ?? '855735869000';
 const region = process.env.CDK_DEFAULT_REGION ?? 'us-east-1';
-const devAllowedCidr = (app.node.tryGetContext('devAllowedCidr') as string | undefined) ?? '39.58.169.213/32';
-const corsOrigin = (app.node.tryGetContext('corsOrigin') as string | undefined) ?? 'http://localhost:3000';
-const imageTag = (app.node.tryGetContext('imageTag') as string | undefined) ?? 'latest';
+const devAllowedCidr =
+  (app.node.tryGetContext('devAllowedCidr') as string | undefined) ?? '39.58.169.213/32';
+const corsOrigin =
+  (app.node.tryGetContext('corsOrigin') as string | undefined) ??
+  'http://localhost:3000,http://127.0.0.1:3000';
+const githubRepo =
+  (app.node.tryGetContext('githubRepo') as string | undefined) ?? 'ianasriaz/criceco-grounds';
 
 const dbDevStack = new CricEcoDatabaseStack(app, 'CricEcoDatabaseDevStack', {
   env: { account, region },
@@ -26,9 +30,9 @@ const coreDevStack = new CricEcoCoreServicesStack(app, 'CricEcoCoreServicesDevSt
   allowedCorsOrigins: ['http://localhost:3000', 'http://127.0.0.1:3000'],
 });
 
-const appRunnerDevStack = new CricEcoAppRunnerStack(app, 'CricEcoAppRunnerDevStack', {
+const apiDevStack = new CricEcoApiStack(app, 'CricEcoApiDevStack', {
   env: { account, region },
-  description: 'CricEco Ground Management Platform - App Runner API, EventBridge worker and CloudWatch',
+  description: 'CricEco Ground Management Platform - ECS Fargate API, ALB, CloudFront HTTPS, OIDC and Worker',
   environmentName: 'dev',
   vpc: dbDevStack.vpc,
   dbSecurityGroup: dbDevStack.dbSecurityGroup,
@@ -38,12 +42,13 @@ const appRunnerDevStack = new CricEcoAppRunnerStack(app, 'CricEcoAppRunnerDevSta
   webAppClientId: coreDevStack.webAppClient.userPoolClientId,
   mediaBucket: coreDevStack.mediaBucket,
   privateDocsBucket: coreDevStack.privateDocsBucket,
-  cloudFrontDomain: coreDevStack.mediaDistribution.distributionDomainName,
+  cloudFrontMediaDomain: coreDevStack.mediaDistribution.distributionDomainName,
   corsOrigin,
-  imageTag,
+  githubRepo,
+  initialDesiredCount: 0,
 });
 
-for (const stack of [dbDevStack, coreDevStack, appRunnerDevStack]) {
+for (const stack of [dbDevStack, coreDevStack, apiDevStack]) {
   cdk.Tags.of(stack).add('Project', 'CricEco');
   cdk.Tags.of(stack).add('Module', 'GroundSystem');
   cdk.Tags.of(stack).add('Environment', 'dev');
