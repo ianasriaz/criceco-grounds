@@ -9,7 +9,7 @@ applications:
             - cd ../.. && npm ci && npm run build --workspace=@criceco/shared
         build:
           commands:
-            - npm run build
+            - npm run build --workspace=@criceco/web
       artifacts:
         baseDirectory: .next
         files:

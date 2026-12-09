@@ -9,9 +9,10 @@ const account = process.env.CDK_DEFAULT_ACCOUNT ?? '855735869000';
 const region = process.env.CDK_DEFAULT_REGION ?? 'us-east-1';
 const devAllowedCidr =
   (app.node.tryGetContext('devAllowedCidr') as string | undefined) ?? '39.58.169.213/32';
+const amplifyWebOrigin = 'https://main.d29bsuv4zq3mrq.amplifyapp.com';
 const corsOrigin =
   (app.node.tryGetContext('corsOrigin') as string | undefined) ??
-  'http://localhost:3000,http://127.0.0.1:3000';
+  `${amplifyWebOrigin},http://localhost:3000,http://127.0.0.1:3000`;
 const githubRepo =
   (app.node.tryGetContext('githubRepo') as string | undefined) ?? 'ianasriaz/criceco-grounds';
 
@@ -27,7 +28,7 @@ const coreDevStack = new CricEcoCoreServicesStack(app, 'CricEcoCoreServicesDevSt
   env: { account, region },
   description: 'CricEco Ground Management Platform - Dev Cognito, S3 buckets and CloudFront CDN',
   environmentName: 'dev',
-  allowedCorsOrigins: ['http://localhost:3000', 'http://127.0.0.1:3000'],
+  allowedCorsOrigins: [amplifyWebOrigin, 'http://localhost:3000', 'http://127.0.0.1:3000'],
 });
 
 const apiDevStack = new CricEcoApiStack(app, 'CricEcoApiDevStack', {
@@ -45,7 +46,7 @@ const apiDevStack = new CricEcoApiStack(app, 'CricEcoApiDevStack', {
   cloudFrontMediaDomain: coreDevStack.mediaDistribution.distributionDomainName,
   corsOrigin,
   githubRepo,
-  initialDesiredCount: 0,
+  initialDesiredCount: 1,
 });
 
 for (const stack of [dbDevStack, coreDevStack, apiDevStack]) {
