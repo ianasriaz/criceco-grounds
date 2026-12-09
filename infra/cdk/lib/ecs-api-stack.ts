@@ -264,7 +264,10 @@ export class CricEcoApiStack extends cdk.Stack {
       assumedBy: new iam.WebIdentityPrincipal(githubOidc.openIdConnectProviderArn, {
         StringEquals: {
           'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
-          'token.actions.githubusercontent.com:sub': `repo:${props.githubRepo}:ref:refs/heads/main`,
+          'token.actions.githubusercontent.com:sub': [
+            `repo:${props.githubRepo}:ref:refs/heads/main`,
+            'repo:ianasriaz@185269554/criceco-grounds@1490264145:ref:refs/heads/main',
+          ],
         },
       }),
     });
