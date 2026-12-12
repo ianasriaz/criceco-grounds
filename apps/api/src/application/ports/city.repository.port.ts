@@ -1,5 +1,6 @@
 export interface CitySummary {
   id: number;
+  geonamesId: number;
   name: string;
   qualifier: string | null;
   province: string;

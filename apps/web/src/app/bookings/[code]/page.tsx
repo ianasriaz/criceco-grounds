@@ -20,11 +20,12 @@ interface TrackedBooking {
   verifiedPaidPkr: number;
   balanceDuePkr: number;
   rejectionReason: string | null;
+  cancellationReason: string | null;
+  cancelledBy: string | null;
   customer: { name: string; clubName: string | null };
   ground: { id: string; name: string; area: string; address: string; cityName: string };
   latestProof: {
     paymentMethod: string;
-    transactionId: string | null;
     claimedAmountPkr: number;
     verificationStatus: string;
   } | null;
@@ -119,6 +120,13 @@ export default function BookingConfirmationSlipPage() {
               </div>
             )}
 
+            {booking.cancellationReason && (
+              <div className="rounded-[14px] bg-[#FBEAE7] border border-[#EFCFCB] p-4 text-xs font-semibold text-[#C43B2F]">
+                Cancelled{booking.cancelledBy ? ` by ${booking.cancelledBy}` : ''}:{' '}
+                {booking.cancellationReason}
+              </div>
+            )}
+
             <div className="space-y-2 text-sm">
               <div className="font-[family-name:var(--font-sora)] font-bold text-base text-[var(--ce-ink)]">
                 {booking.ground.name}
@@ -148,10 +156,10 @@ export default function BookingConfirmationSlipPage() {
                 <span className="text-[var(--ce-ink-muted)]">Cash Balance Due at Ground</span>
                 <span className="font-bold ce-tabular">{formatPkr(booking.balanceDuePkr)}</span>
               </div>
-              {booking.latestProof?.transactionId && (
+              {booking.latestProof && (
                 <div className="flex justify-between">
-                  <span className="text-[var(--ce-ink-muted)]">Submitted TID</span>
-                  <span className="font-mono font-bold">{booking.latestProof.transactionId}</span>
+                  <span className="text-[var(--ce-ink-muted)]">Payment Proof Status</span>
+                  <span className="font-bold uppercase">{booking.latestProof.verificationStatus}</span>
                 </div>
               )}
             </div>

@@ -2,18 +2,23 @@ import { Body, Controller, Get, Param, Patch, Post, Query, UseGuards } from '@ne
 import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import {
   BookingStatus,
+  cancelBookingSchema,
   CommissionSettlementStatus,
   CreateApiClientInput,
   createApiClientSchema,
+  RotateApiClientInput,
+  rotateApiClientSchema,
   UpdateApiClientInput,
   updateApiClientSchema,
   updateCommissionStatusSchema,
   UserRole,
 } from '@criceco/shared';
+import { AuthenticatedPrincipal } from '../../../application/ports/auth.port';
 import { AdminOperationsUseCase } from '../../../application/use-cases/admin/admin-operations.use-case';
 import { AuthGuard } from '../auth/auth.guard';
-import { Roles } from '../auth/decorators';
+import { CurrentUser, Roles } from '../auth/decorators';
 import { RolesGuard } from '../auth/roles.guard';
+import { UuidParamPipe } from '../pipes/uuid-param.pipe';
 import { ZodValidationPipe } from '../pipes/zod-validation.pipe';
 
 @ApiTags('Admin Console - Operations, Partner Keys & Commissions')
@@ -29,6 +34,16 @@ export class AdminOperationsController {
   @ApiOperation({ summary: 'Audit all bookings and payment proofs platform-wide' })
   async listBookings(@Query('status') status?: BookingStatus) {
     return this.adminOps.listAllBookings(status);
+  }
+
+  @Post('bookings/:id/cancel')
+  @ApiOperation({ summary: 'Cancel any booking as platform admin (voids commission, creates pending refunds, emits webhook)' })
+  async cancelBooking(
+    @CurrentUser() user: AuthenticatedPrincipal,
+    @Param('id', new UuidParamPipe('bookingId')) id: string,
+    @Body(new ZodValidationPipe(cancelBookingSchema)) body: { reason: string },
+  ) {
+    return this.adminOps.cancelBookingAsAdmin(user, id, body.reason);
   }
 
   @Get('api-clients')
@@ -50,10 +65,21 @@ export class AdminOperationsController {
   @Patch('api-clients/:id')
   @ApiOperation({ summary: 'Update webhook URL or revoke/reactivate a Partner API client' })
   async updateApiClient(
-    @Param('id') id: string,
+    @Param('id', new UuidParamPipe('apiClientId')) id: string,
     @Body(new ZodValidationPipe(updateApiClientSchema)) body: UpdateApiClientInput,
   ) {
     return this.adminOps.updateApiClient(id, body);
+  }
+
+  @Post('api-clients/:id/rotate')
+  @ApiOperation({
+    summary: 'Rotate Partner API key and/or HMAC webhook secret in-place with optional 24h grace window',
+  })
+  async rotateApiClient(
+    @Param('id', new UuidParamPipe('apiClientId')) id: string,
+    @Body(new ZodValidationPipe(rotateApiClientSchema)) body: RotateApiClientInput,
+  ) {
+    return this.adminOps.rotateApiClientCredentials(id, body);
   }
 
   @Get('commissions')
@@ -68,9 +94,9 @@ export class AdminOperationsController {
   }
 
   @Patch('commissions/:id/status')
-  @ApiOperation({ summary: 'Update commission entry settlement status (unbilled, invoiced, paid)' })
+  @ApiOperation({ summary: 'Update commission entry settlement status (unbilled, invoiced, paid, voided)' })
   async updateCommissionStatus(
-    @Param('id') id: string,
+    @Param('id', new UuidParamPipe('commissionId')) id: string,
     @Body(new ZodValidationPipe(updateCommissionStatusSchema))
     body: { settlementStatus: CommissionSettlementStatus },
   ) {

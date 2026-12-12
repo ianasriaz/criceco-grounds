@@ -3,12 +3,15 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  BookingCancelledBy,
   BookingSource,
   BookingStatus,
   GroundStatus,
   PaymentMethod,
   PaymentPolicyType,
+  PaymentStatus,
   PitchType,
+  RefundStatus,
   UserRole,
 } from '@criceco/shared';
 import { BookingsUseCase } from '../application/use-cases/bookings/bookings.use-case';
@@ -16,6 +19,7 @@ import { OwnerBookingsUseCase } from '../application/use-cases/owner/owner-booki
 import { OwnerGroundsUseCase } from '../application/use-cases/owner/owner-grounds.use-case';
 import {
   DuplicateTransactionIdError,
+  ForbiddenDomainError,
   SlotConflictError,
 } from '../domain/errors/domain.error';
 import { PrismaService } from '../infrastructure/persistence/prisma.service';
@@ -51,6 +55,7 @@ describe.skipIf(!runLive)('Live PostgreSQL 17 Concurrency & Anti-Fraud Integrity
   let ownerId = '';
   let ownerSub = `itest-owner-${testSuffix}`;
   let groundId = '';
+  let partnerClientId = '';
   const createdBookingIds: string[] = [];
 
   // Choose a future Saturday so slot is guaranteed in the future
@@ -97,6 +102,18 @@ describe.skipIf(!runLive)('Live PostgreSQL 17 Concurrency & Anti-Fraud Integrity
     });
     groundId = ground.id;
 
+    const partner = await prisma.apiClient.create({
+      data: {
+        name: `ITest Partner ${testSuffix}`,
+        clientId: `itest-partner-${testSuffix}`,
+        apiKeyHash: crypto.createHash('sha256').update(`key-${testSuffix}`).digest('hex'),
+        webhookUrl: 'https://example.com/webhook',
+        webhookSecretEnc: `whsec_${testSuffix}`,
+        status: 'active',
+      },
+    });
+    partnerClientId = partner.id;
+
     await prisma.slotTemplate.createMany({
       data: [
         {
@@ -123,6 +140,9 @@ describe.skipIf(!runLive)('Live PostgreSQL 17 Concurrency & Anti-Fraud Integrity
 
   afterAll(async () => {
     if (createdBookingIds.length > 0) {
+      await prisma.bookingRefund.deleteMany({
+        where: { bookingId: { in: createdBookingIds } },
+      });
       await prisma.commissionLedger.deleteMany({
         where: { bookingId: { in: createdBookingIds } },
       });
@@ -132,6 +152,10 @@ describe.skipIf(!runLive)('Live PostgreSQL 17 Concurrency & Anti-Fraud Integrity
       await prisma.booking.deleteMany({
         where: { id: { in: createdBookingIds } },
       });
+    }
+    if (partnerClientId) {
+      await prisma.outboxEvent.deleteMany({ where: { apiClientId: partnerClientId } });
+      await prisma.apiClient.delete({ where: { id: partnerClientId } }).catch(() => {});
     }
     await prisma.outboxEvent.deleteMany({
       where: {
@@ -234,5 +258,138 @@ describe.skipIf(!runLive)('Live PostgreSQL 17 Concurrency & Anti-Fraud Integrity
     expect(approved.verifiedPaidPkr).toBe(4500);
     expect(approved.balanceDuePkr).toBe(10500);
     expect(approved.commissionLoggedPkr).toBe(750);
-  }, 20_000);
+  }, 45_000);
+
+  it('supports 2-club split payments, S1 public block, per-club verify, owner cancel & refund completion', async () => {
+    const splitDate = '2027-01-16'; // Following Saturday
+    const hold = await bookings.holdSlot(
+      {
+        groundId,
+        slotDate: splitDate,
+        startTime: '18:30',
+        endTime: '21:30',
+        externalRefId: `match_${testSuffix}:1`,
+        expectedPayersCount: 2,
+        paymentShares: [
+          { payerRef: 'club_a', clubName: 'Model Town CC', expectedAdvancePkr: 3001 },
+          { payerRef: 'club_b', clubName: 'Gulberg XI', expectedAdvancePkr: 2999 },
+        ],
+        actor: { name: 'Hamza Khan', role: 'club_owner', clubName: 'Model Town CC' },
+        customer: {
+          name: 'Hamza Khan',
+          phone: '0300-5556677',
+          clubName: 'Model Town CC',
+          opponentClubName: 'Gulberg XI',
+        },
+      },
+      BookingSource.CRICECO_APP,
+      partnerClientId,
+    );
+    createdBookingIds.push(hold.bookingId);
+    expect(hold.expectedPayersCount).toBe(2);
+    expect(hold.pricing.requiredAdvancePkr).toBe(6000);
+
+    // S1: Public unauthenticated route must NOT submit payment on a partner booking
+    await expect(
+      bookings.submitPaymentProof(hold.bookingId, {
+        paymentMethod: PaymentMethod.JAZZCASH,
+        transactionId: `PUB-ATTACK-${testSuffix}`,
+        receiptS3Key: `receipts/${hold.bookingId}/attack.jpg`,
+        claimedAmountPkr: 3001,
+        payerRef: 'club_a',
+      }),
+    ).rejects.toThrow(ForbiddenDomainError);
+
+    // Club A submits its share (3,001 PKR) -> booking stays HELD waiting for Club B
+    const p1 = await bookings.submitPaymentProof(
+      hold.bookingId,
+      {
+        paymentMethod: PaymentMethod.JAZZCASH,
+        transactionId: `JC-SPLITA-${testSuffix}`,
+        receiptS3Key: `receipts/${hold.bookingId}/a.jpg`,
+        claimedAmountPkr: 3001,
+        payerRef: 'club_a',
+        payerClubName: 'Model Town CC',
+        actor: { name: 'Ali Raza', role: 'manager', clubName: 'Model Town CC' },
+      },
+      partnerClientId,
+    );
+    expect(p1.status).toBe(BookingStatus.HELD);
+    expect(p1.allPayersSubmitted).toBe(false);
+
+    // Club B submits its share (2,999 PKR) -> moves to PENDING_OWNER_APPROVAL
+    const p2 = await bookings.submitPaymentProof(
+      hold.bookingId,
+      {
+        paymentMethod: PaymentMethod.EASYPAISA,
+        transactionId: `EP-SPLITB-${testSuffix}`,
+        receiptS3Key: `receipts/${hold.bookingId}/b.jpg`,
+        claimedAmountPkr: 2999,
+        payerRef: 'club_b',
+        payerClubName: 'Gulberg XI',
+        actor: { name: 'Bilal Tariq', role: 'club_owner', clubName: 'Gulberg XI' },
+      },
+      partnerClientId,
+    );
+    expect(p2.status).toBe(BookingStatus.PENDING_OWNER_APPROVAL);
+    expect(p2.allPayersSubmitted).toBe(true);
+
+    const ownerPrincipal = {
+      sub: ownerSub,
+      email: `itest-${testSuffix}@criceco.test`,
+      role: UserRole.GROUND_OWNER,
+    };
+
+    // Owner verifies Club A first -> still pending_owner_approval
+    const v1 = await ownerBookings.approveBooking(ownerPrincipal, hold.bookingId, {
+      proofId: p1.proofId,
+    });
+    expect(v1.confirmed).toBe(false);
+    expect(v1.status).toBe(BookingStatus.PENDING_OWNER_APPROVAL);
+    expect(v1.verifiedPaidPkr).toBe(3001);
+
+    // Owner verifies Club B -> CONFIRMED!
+    const v2 = await ownerBookings.approveBooking(ownerPrincipal, hold.bookingId, {
+      proofId: p2.proofId,
+    });
+    expect(v2.confirmed).toBe(true);
+    expect(v2.status).toBe(BookingStatus.CONFIRMED);
+    expect(v2.verifiedPaidPkr).toBe(6000);
+    expect(v2.balanceDuePkr).toBe(14000);
+
+    // Owner cancels confirmed booking (rain/maintenance) -> cancelledBy='owner' + 2 pending refunds
+    const cancelled = await ownerBookings.cancelBookingByOwner(
+      ownerPrincipal,
+      hold.bookingId,
+      'Heavy rain flooded outfield',
+    );
+    expect(cancelled.status).toBe(BookingStatus.CANCELLED);
+    expect(cancelled.cancelledBy).toBe(BookingCancelledBy.OWNER);
+    expect(cancelled.refundsCreatedCount).toBe(2);
+
+    // Partner GET exposes cancelledBy, holdActor, payments[2], and refunds[2]
+    const details = await bookings.getPartnerBooking({
+      apiClientId: partnerClientId,
+      bookingId: hold.bookingId,
+    });
+    expect(details.cancelledBy).toBe(BookingCancelledBy.OWNER);
+    expect(details.holdActor?.name).toBe('Hamza Khan');
+    expect(details.payments).toHaveLength(2);
+    expect(details.refunds).toHaveLength(2);
+
+    // Owner completes both refunds -> booking paymentStatus becomes REFUNDED
+    for (const r of details.refunds) {
+      await ownerBookings.updateRefund(ownerPrincipal, r.id, {
+        status: RefundStatus.COMPLETED,
+        refundTransactionId: `REF-${r.payerRef}-${testSuffix}`,
+      });
+    }
+
+    const afterRefund = await bookings.getPartnerBooking({
+      apiClientId: partnerClientId,
+      bookingId: hold.bookingId,
+    });
+    expect(afterRefund.paymentStatus).toBe(PaymentStatus.REFUNDED);
+    expect(afterRefund.refunds.every((r) => r.status === RefundStatus.COMPLETED)).toBe(true);
+  }, 90_000);
 });

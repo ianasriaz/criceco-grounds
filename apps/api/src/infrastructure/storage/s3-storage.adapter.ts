@@ -70,6 +70,7 @@ export class S3PresignedStorageAdapter implements StoragePort {
 
     const uploadUrl = await getSignedUrl(this.client, command, {
       expiresIn: expiresInSeconds,
+      signableHeaders: new Set(['content-type']),
     });
 
     return { s3Key, uploadUrl, expiresInSeconds };

@@ -26,9 +26,10 @@ export class ManualTransferProofStrategy implements PaymentVerificationStrategy 
     if (!candidate.receiptS3Key || candidate.receiptS3Key.trim().length < 5) {
       throw new ValidationDomainError('Upload a clear screenshot or photo of your transfer receipt.');
     }
-    if (candidate.claimedAmountPkr < candidate.requiredAdvancePkr) {
+    const minRequired = candidate.minimumRequiredAmountPkr ?? candidate.requiredAdvancePkr;
+    if (candidate.claimedAmountPkr < minRequired) {
       throw new ValidationDomainError(
-        `Transferred amount (PKR ${candidate.claimedAmountPkr.toLocaleString('en-PK')}) is less than the required advance (PKR ${candidate.requiredAdvancePkr.toLocaleString('en-PK')}).`,
+        `Transferred amount (PKR ${candidate.claimedAmountPkr.toLocaleString('en-PK')}) is less than the required amount (PKR ${minRequired.toLocaleString('en-PK')}).`,
       );
     }
   }
@@ -57,9 +58,10 @@ export class PartnerReferenceStrategy implements PaymentVerificationStrategy {
     if (!candidate.transactionId || candidate.transactionId.trim().length < 4) {
       throw new ValidationDomainError('Partner verified submission requires a unique partner reference ID.');
     }
-    if (candidate.claimedAmountPkr < candidate.requiredAdvancePkr) {
+    const minRequired = candidate.minimumRequiredAmountPkr ?? candidate.requiredAdvancePkr;
+    if (candidate.claimedAmountPkr < minRequired) {
       throw new ValidationDomainError(
-        `Partner payment amount (PKR ${candidate.claimedAmountPkr}) is below required advance (PKR ${candidate.requiredAdvancePkr}).`,
+        `Partner payment amount (PKR ${candidate.claimedAmountPkr}) is below required amount (PKR ${minRequired}).`,
       );
     }
   }

@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { Copy, KeyRound, Plus } from 'lucide-react';
+import { Copy, KeyRound, Plus, RefreshCw } from 'lucide-react';
 import { ApiClientStatus, UserRole } from '@criceco/shared';
 import { apiFetch, ApiClientError } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
@@ -83,6 +83,33 @@ export default function AdminApiClientsPage() {
       body: { status: nextStatus },
     });
     await load();
+  }
+
+  async function rotateCredentials(c: ApiClientRow) {
+    if (!token) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await apiFetch<{
+        clientId: string;
+        apiKey: string;
+        webhookSecret: string;
+      }>(`/admin/api-clients/${c.id}/rotate`, {
+        method: 'POST',
+        token,
+        body: {
+          rotateApiKey: true,
+          rotateWebhookSecret: true,
+          revokePreviousImmediately: false,
+        },
+      });
+      setNewlyCreated(res);
+      await load();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : 'Credential rotation failed.');
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -228,13 +255,24 @@ export default function AdminApiClientsPage() {
                       {c.bookingsCount} synced bookings · {c.webhookEventsCount} webhook deliveries
                     </div>
                   </div>
-                  <CeButton
-                    dense
-                    variant={c.status === ApiClientStatus.ACTIVE ? 'danger' : 'soft'}
-                    onClick={() => void toggleStatus(c)}
-                  >
-                    {c.status === ApiClientStatus.ACTIVE ? 'Revoke' : 'Reactivate'}
-                  </CeButton>
+                  <div className="flex items-center gap-2">
+                    <CeButton
+                      dense
+                      variant="soft"
+                      disabled={busy}
+                      onClick={() => void rotateCredentials(c)}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      Rotate Keys
+                    </CeButton>
+                    <CeButton
+                      dense
+                      variant={c.status === ApiClientStatus.ACTIVE ? 'danger' : 'soft'}
+                      onClick={() => void toggleStatus(c)}
+                    >
+                      {c.status === ApiClientStatus.ACTIVE ? 'Revoke' : 'Reactivate'}
+                    </CeButton>
+                  </div>
                 </div>
               ))}
             </div>

@@ -35,11 +35,21 @@ export class PartnerApiKeyGuard implements CanActivate {
     }
 
     const providedHash = Buffer.from(hashApiKey(apiKey), 'utf8');
-    const storedHash = Buffer.from(client.apiKeyHash, 'utf8');
-    if (
-      providedHash.length !== storedHash.length ||
-      !crypto.timingSafeEqual(providedHash, storedHash)
-    ) {
+    const matchesHash = (stored: string | null | undefined): boolean => {
+      if (!stored) return false;
+      const buf = Buffer.from(stored, 'utf8');
+      return buf.length === providedHash.length && crypto.timingSafeEqual(providedHash, buf);
+    };
+
+    const isPrimaryMatch = matchesHash(client.apiKeyHash);
+    // Allow previous rotated key for 24 hours unless explicitly revoked during rotation
+    const inRotationGrace =
+      Boolean(client.previousApiKeyHash) &&
+      Boolean(client.keyRotatedAt) &&
+      Date.now() - client.keyRotatedAt!.getTime() <= 24 * 60 * 60 * 1000;
+    const isGraceMatch = inRotationGrace && matchesHash(client.previousApiKeyHash);
+
+    if (!isPrimaryMatch && !isGraceMatch) {
       throw new UnauthorizedDomainError('Invalid partner API key.');
     }
 

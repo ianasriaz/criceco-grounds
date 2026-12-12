@@ -1,16 +1,23 @@
 import { Inject, Injectable } from '@nestjs/common';
 import {
+  BookingActor,
+  BookingCancelledBy,
+  BookingPaymentShare,
   BookingSource,
   BookingStatus,
   calculateRequiredAdvancePkr,
+  CancelBookingInput,
+  CommissionSettlementStatus,
   CustomerSnapshot,
   GroundStatus,
   HoldSlotInput,
   OwnerPaymentAccount,
   PaymentMethod,
   PaymentPolicyType,
+  PaymentStage,
   PaymentStatus,
   ProofVerificationStatus,
+  RefundStatus,
   SlotAvailabilityStatus,
   SlotOverrideType,
   SubmitPaymentProofInput,
@@ -21,6 +28,7 @@ import {
   EntityNotFoundError,
   ForbiddenDomainError,
   HoldExpiredError,
+  InvalidStateTransitionError,
   SlotConflictError,
   ValidationDomainError,
 } from '../../../domain/errors/domain.error';
@@ -38,35 +46,32 @@ import { PORT_TOKENS } from '../../ports/tokens';
 const HOLD_DURATION_MS = 30 * 60 * 1000; // 30 minutes
 const OWNER_APPROVAL_WINDOW_MS = 6 * 60 * 60 * 1000; // 6 hours
 
-function extractPgErrorCode(err: unknown): string | null {
+function extractPgErrorCode(err: unknown): { code: string | null; constraint?: string } {
   if (err && typeof err === 'object') {
     const rec = err as Record<string, unknown>;
-    if (typeof rec.code === 'string') {
-      if (rec.code === 'P2002') return '23505';
-      if (rec.code === '23P01' || rec.code === '23505') return rec.code;
+    const msg =
+      (typeof rec.message === 'string' ? rec.message : '') +
+      (rec.meta && typeof rec.meta === 'object' && typeof (rec.meta as Record<string, unknown>).message === 'string'
+        ? String((rec.meta as Record<string, unknown>).message)
+        : '');
+
+    if (msg.includes('bookings_no_overlap_active') || msg.includes('23P01') || rec.code === '23P01') {
+      return { code: '23P01', constraint: 'bookings_no_overlap_active' };
     }
-    if (rec.meta && typeof rec.meta === 'object') {
-      const meta = rec.meta as Record<string, unknown>;
-      if (typeof meta.code === 'string') return meta.code;
-      if (typeof meta.message === 'string') {
-        if (meta.message.includes('bookings_no_overlap_active') || meta.message.includes('23P01')) {
-          return '23P01';
-        }
-        if (meta.message.includes('booking_payment_proofs_method_tid_uniq')) {
-          return '23505';
-        }
-      }
+    if (msg.includes('booking_payment_proofs_booking_payer_advance_uniq')) {
+      return { code: '23505', constraint: 'booking_payment_proofs_booking_payer_advance_uniq' };
     }
-    if (typeof rec.message === 'string') {
-      if (rec.message.includes('bookings_no_overlap_active') || rec.message.includes('23P01')) {
-        return '23P01';
-      }
-      if (rec.message.includes('booking_payment_proofs_method_tid_uniq')) {
-        return '23505';
-      }
+    if (msg.includes('booking_payment_proofs_method_tid_uniq') || rec.code === 'P2002' || rec.code === '23505') {
+      return { code: '23505', constraint: 'booking_payment_proofs_method_tid_uniq' };
     }
   }
-  return null;
+  return { code: null };
+}
+
+function maskDisplayName(fullName: string): string {
+  const parts = fullName.trim().split(/\s+/);
+  if (parts.length <= 1) return parts[0] ? `${parts[0].slice(0, 2)}***` : 'Customer';
+  return `${parts[0]} ${parts[parts.length - 1].charAt(0)}.`;
 }
 
 @Injectable()
@@ -144,11 +149,16 @@ export class BookingsUseCase {
         `No active slot template matches ${input.startTime}-${input.endTime} on ${input.slotDate}.`,
       );
     }
-    if (targetSlot.status === SlotAvailabilityStatus.HELD || targetSlot.status === SlotAvailabilityStatus.BOOKED) {
+    if (
+      targetSlot.status === SlotAvailabilityStatus.HELD ||
+      targetSlot.status === SlotAvailabilityStatus.BOOKED
+    ) {
       throw new SlotConflictError();
     }
     if (targetSlot.status === SlotAvailabilityStatus.BLOCKED) {
-      throw new ValidationDomainError(targetSlot.overrideReason ?? 'This slot is blocked on this date.');
+      throw new ValidationDomainError(
+        targetSlot.overrideReason ?? 'This slot is blocked on this date.',
+      );
     }
     if (targetSlot.status === SlotAvailabilityStatus.PASSED) {
       throw new ValidationDomainError('Cannot book a slot whose start time has already passed.');
@@ -162,6 +172,37 @@ export class BookingsUseCase {
       ground.paymentPolicy as PaymentPolicyType,
       ground.advancePercent,
     );
+
+    // Validate multi-payer split configuration (optional; defaults to single-payer = 1)
+    const shares = input.paymentShares ?? null;
+    const expectedPayersCount = shares ? shares.length : (input.expectedPayersCount ?? 1);
+    if (shares) {
+      const seenRefs = new Set<string>();
+      for (const share of shares) {
+        const key = share.payerRef.trim().toLowerCase();
+        if (seenRefs.has(key)) {
+          throw new ValidationDomainError(
+            `Duplicate payerRef "${share.payerRef}" in paymentShares.`,
+          );
+        }
+        seenRefs.add(key);
+      }
+      if (input.expectedPayersCount && input.expectedPayersCount !== shares.length) {
+        throw new ValidationDomainError(
+          'expectedPayersCount must match the number of entries in paymentShares.',
+        );
+      }
+      const sumShareAdvance = shares.reduce((s, x) => s + x.expectedAdvancePkr, 0);
+      if (
+        ground.paymentPolicy !== PaymentPolicyType.PAY_AT_GROUND &&
+        sumShareAdvance < requiredAdvancePkr
+      ) {
+        throw new ValidationDomainError(
+          `Sum of paymentShares.expectedAdvancePkr (PKR ${sumShareAdvance}) is less than requiredAdvancePkr (PKR ${requiredAdvancePkr}).`,
+        );
+      }
+    }
+
     const holdExpiresAt = new Date(now.getTime() + HOLD_DURATION_MS);
 
     try {
@@ -182,6 +223,9 @@ export class BookingsUseCase {
           balanceDuePkr: totalPricePkr,
           paymentStatus: PaymentStatus.UNPAID,
           customerSnapshot: input.customer as unknown as Prisma.InputJsonValue,
+          expectedPayersCount,
+          paymentSharesJson: shares ? (shares as unknown as Prisma.InputJsonValue) : Prisma.JsonNull,
+          holdActorJson: input.actor ? (input.actor as unknown as Prisma.InputJsonValue) : Prisma.JsonNull,
           holdExpiresAt,
         },
       });
@@ -196,6 +240,9 @@ export class BookingsUseCase {
         status: booking.status,
         source: booking.source,
         externalRefId: booking.externalRefId,
+        expectedPayersCount: booking.expectedPayersCount,
+        paymentShares: shares,
+        holdActor: input.actor ?? null,
         ground: {
           id: ground.id,
           name: ground.name,
@@ -217,10 +264,11 @@ export class BookingsUseCase {
           balanceDueAtGroundPkr: totalPricePkr - requiredAdvancePkr,
         },
         holdExpiresAt: booking.holdExpiresAt,
+        createdAt: booking.createdAt,
         ownerPaymentAccounts: paymentAccounts,
       };
     } catch (err) {
-      if (extractPgErrorCode(err) === '23P01') {
+      if (extractPgErrorCode(err).code === '23P01') {
         throw new SlotConflictError();
       }
       throw err;
@@ -234,6 +282,13 @@ export class BookingsUseCase {
   ) {
     const booking = await this.prisma.booking.findUnique({ where: { id: bookingId } });
     if (!booking) throw new EntityNotFoundError('Booking not found.');
+
+    // Security S1: Public routes can NEVER touch partner-created bookings
+    if (!partnerApiClientId && booking.source === BookingSource.CRICECO_APP) {
+      throw new ForbiddenDomainError(
+        'Partner bookings must upload receipts through the authenticated Partner Sync API.',
+      );
+    }
     if (partnerApiClientId && booking.apiClientId !== partnerApiClientId) {
       throw new ForbiddenDomainError('Booking does not belong to this partner API client.');
     }
@@ -262,9 +317,24 @@ export class BookingsUseCase {
       where: { id: bookingId },
       include: {
         ground: { include: { owner: true, city: true } },
+        paymentProofs: {
+          where: {
+            paymentStage: PaymentStage.ADVANCE,
+            verificationStatus: {
+              in: [ProofVerificationStatus.PENDING, ProofVerificationStatus.VERIFIED],
+            },
+          },
+        },
       },
     });
     if (!booking) throw new EntityNotFoundError('Booking not found.');
+
+    // Security S1: Block unauthenticated public endpoints from mutating partner bookings
+    if (!partnerApiClientId && booking.source === BookingSource.CRICECO_APP) {
+      throw new ForbiddenDomainError(
+        'Partner bookings must submit payments through the authenticated Partner Sync API.',
+      );
+    }
     if (partnerApiClientId && booking.apiClientId !== partnerApiClientId) {
       throw new ForbiddenDomainError('Booking does not belong to this partner API client.');
     }
@@ -277,20 +347,118 @@ export class BookingsUseCase {
 
     const now = new Date();
     if (booking.holdExpiresAt && booking.holdExpiresAt.getTime() < now.getTime()) {
-      await this.prisma.booking.update({
-        where: { id: booking.id },
-        data: { status: BookingStatus.EXPIRED },
+      // Atomic expiry + refund creation for partial payers + emit booking.expired webhook (GA-11)
+      await this.prisma.$transaction(async (tx) => {
+        const res = await tx.booking.updateMany({
+          where: { id: booking.id, status: BookingStatus.HELD },
+          data: { status: BookingStatus.EXPIRED, holdExpiresAt: null },
+        });
+        if (res.count === 0) return;
+
+        if (booking.paymentProofs.length > 0) {
+          await tx.bookingPaymentProof.updateMany({
+            where: { bookingId: booking.id, verificationStatus: ProofVerificationStatus.PENDING },
+            data: {
+              verificationStatus: ProofVerificationStatus.VOIDED,
+              notes: 'Hold expired before all required payments were submitted.',
+            },
+          });
+          for (const existingProof of booking.paymentProofs) {
+            if (
+              existingProof.claimedAmountPkr > 0 &&
+              existingProof.paymentMethod !== PaymentMethod.CASH_AT_GROUND
+            ) {
+              await tx.bookingRefund.create({
+                data: {
+                  bookingId: booking.id,
+                  proofId: existingProof.id,
+                  payerRef: existingProof.payerRef,
+                  payerClubName: existingProof.payerClubName,
+                  amountPkr: existingProof.claimedAmountPkr,
+                  cancellationFeePkr: 0,
+                  netRefundPkr: existingProof.claimedAmountPkr,
+                  status: RefundStatus.PENDING,
+                  reason: 'Hold expired before all required club payments were submitted.',
+                },
+              });
+            }
+          }
+        }
+
+        if (booking.apiClientId) {
+          await tx.outboxEvent.create({
+            data: {
+              eventType: 'booking.expired',
+              targetType: 'webhook',
+              apiClientId: booking.apiClientId,
+              payloadJson: {
+                event: 'booking.expired',
+                bookingId: booking.id,
+                bookingCode: booking.bookingCode,
+                externalRefId: booking.externalRefId,
+                status: BookingStatus.EXPIRED,
+                timestamp: now.toISOString(),
+              },
+            },
+          });
+        }
       });
       throw new HoldExpiredError();
     }
 
     if (
       input.paymentMethod === PaymentMethod.PARTNER_VERIFIED &&
-      booking.source !== BookingSource.CRICECO_APP
+      (!partnerApiClientId || booking.source !== BookingSource.CRICECO_APP)
     ) {
       throw new ForbiddenDomainError(
         'partner_verified payment method is only accepted through the Partner Sync API.',
       );
+    }
+
+    // Security S8: Bind receiptS3Key strictly to this booking's receipts folder
+    if (input.receiptS3Key) {
+      const expectedPrefix = `receipts/${booking.id}/`;
+      if (!input.receiptS3Key.startsWith(expectedPrefix) || input.receiptS3Key.includes('..')) {
+        throw new ValidationDomainError(
+          'receiptS3Key must belong to this booking (obtain via /receipt-presign).',
+        );
+      }
+    }
+
+    const isMultiPayer = booking.expectedPayersCount > 1;
+    const shares = Array.isArray(booking.paymentSharesJson)
+      ? (booking.paymentSharesJson as unknown as BookingPaymentShare[])
+      : null;
+
+    let minRequiredForThisSubmission = booking.requiredAdvancePkr;
+    let resolvedPayerClubName = input.payerClubName?.trim() || input.actor?.clubName?.trim() || null;
+
+    if (isMultiPayer) {
+      if (!input.payerRef || !input.payerRef.trim()) {
+        throw new ValidationDomainError(
+          'payerRef is required when submitting payment on a multi-payer split booking.',
+        );
+      }
+      const normRef = input.payerRef.trim().toLowerCase();
+      if (booking.paymentProofs.some((p) => p.payerRef?.toLowerCase() === normRef)) {
+        throw new ValidationDomainError(
+          `A payment proof for payerRef "${input.payerRef}" has already been submitted for this booking.`,
+        );
+      }
+      if (shares) {
+        const matchedShare = shares.find((s) => s.payerRef.trim().toLowerCase() === normRef);
+        if (!matchedShare) {
+          throw new ValidationDomainError(
+            `payerRef "${input.payerRef}" does not match any expected payer on this booking.`,
+          );
+        }
+        minRequiredForThisSubmission = matchedShare.expectedAdvancePkr;
+        resolvedPayerClubName = resolvedPayerClubName || matchedShare.clubName;
+      } else {
+        // Multi-payer without explicit per-payer shares: allow partial shares as long as combined sum meets advance on final payer
+        minRequiredForThisSubmission =
+          booking.ground.paymentPolicy === PaymentPolicyType.PAY_AT_GROUND ? 0 : 1;
+      }
     }
 
     this.paymentStrategies.validate({
@@ -299,71 +467,124 @@ export class BookingsUseCase {
       receiptS3Key: input.receiptS3Key,
       claimedAmountPkr: input.claimedAmountPkr,
       requiredAdvancePkr: booking.requiredAdvancePkr,
+      minimumRequiredAmountPkr: minRequiredForThisSubmission,
       groundPolicy: booking.ground.paymentPolicy as PaymentPolicyType,
     });
 
-    assertBookingTransition(
-      booking.status as BookingStatus,
-      BookingStatus.PENDING_OWNER_APPROVAL,
-    );
-
-    const approvalDeadline = new Date(now.getTime() + OWNER_APPROVAL_WINDOW_MS);
-    const nextPaymentStatus =
-      input.paymentMethod === PaymentMethod.CASH_AT_GROUND
-        ? PaymentStatus.PAY_AT_GROUND
-        : PaymentStatus.PROOF_SUBMITTED;
-
+    const isPayAtGround = input.paymentMethod === PaymentMethod.CASH_AT_GROUND;
     const customer = booking.customerSnapshot as unknown as CustomerSnapshot;
+    const approvalDeadline = new Date(now.getTime() + OWNER_APPROVAL_WINDOW_MS);
 
     try {
-      const updated = await this.prisma.$transaction(async (tx) => {
-        const proof = await tx.bookingPaymentProof.create({
-          data: {
+      const result = await this.prisma.$transaction(async (tx) => {
+        // Row-level lock eliminates concurrent submit-payment race (Audit R1)
+        const lockedRows = await tx.$queryRaw<Array<{ status: string; expected_payers_count: number }>>`
+          SELECT status, expected_payers_count
+          FROM bookings
+          WHERE id = ${booking.id}::uuid
+          FOR UPDATE
+        `;
+        const locked = lockedRows[0];
+        if (!locked || locked.status !== BookingStatus.HELD) {
+          throw new ValidationDomainError(
+            `Payment proof can only be submitted for a held booking (current status: ${locked?.status ?? 'unknown'}).`,
+          );
+        }
+
+        const existingActiveProofs = await tx.bookingPaymentProof.findMany({
+          where: {
             bookingId: booking.id,
-            paymentMethod: input.paymentMethod,
-            transactionId: input.transactionId?.trim() || null,
-            receiptS3Key: input.receiptS3Key?.trim() || null,
-            claimedAmountPkr:
-              input.paymentMethod === PaymentMethod.CASH_AT_GROUND ? 0 : input.claimedAmountPkr,
-            verificationStatus: ProofVerificationStatus.PENDING,
-            notes: input.notes?.trim() || null,
-          },
-        });
-
-        const nextBooking = await tx.booking.update({
-          where: { id: booking.id },
-          data: {
-            status: BookingStatus.PENDING_OWNER_APPROVAL,
-            paymentStatus: nextPaymentStatus,
-            approvalDeadline,
-            holdExpiresAt: null,
-          },
-        });
-
-        await tx.outboxEvent.create({
-          data: {
-            eventType: 'booking.payment_submitted',
-            targetType: 'email',
-            payloadJson: {
-              to: booking.ground.owner.email,
-              subject: `Action Required: Verify Booking ${booking.bookingCode} (${booking.ground.name})`,
-              text: [
-                `Assalam-o-Alaikum ${booking.ground.owner.fullName},`,
-                '',
-                `A new booking (${booking.bookingCode}) for ${booking.ground.name} is awaiting your verification.`,
-                `Customer: ${customer.name} (${customer.phone})`,
-                `Date: ${booking.slotDate.toISOString().slice(0, 10)}`,
-                `Method: ${input.paymentMethod} · Claimed: PKR ${proof.claimedAmountPkr.toLocaleString('en-PK')}`,
-                proof.transactionId ? `Transaction ID: ${proof.transactionId}` : '',
-                '',
-                'Sign in to your CricEco Ground Owner Portal to inspect the receipt and Approve or Reject.',
-              ]
-                .filter(Boolean)
-                .join('\n'),
+            paymentStage: PaymentStage.ADVANCE,
+            verificationStatus: {
+              in: [ProofVerificationStatus.PENDING, ProofVerificationStatus.VERIFIED],
             },
           },
         });
 
+        const nextCount = existingActiveProofs.length + 1;
+        const willCompleteAllPayers = nextCount >= locked.expected_payers_count;
+        const combinedClaimedPkr =
+          existingActiveProofs.reduce((sum, p) => sum + p.claimedAmountPkr, 0) +
+          (isPayAtGround ? 0 : input.claimedAmountPkr);
+
+        if (
+          willCompleteAllPayers &&
+          !isPayAtGround &&
+          combinedClaimedPkr < booking.requiredAdvancePkr
+        ) {
+          throw new ValidationDomainError(
+            `Combined submitted advance (PKR ${combinedClaimedPkr.toLocaleString('en-PK')}) is less than required advance (PKR ${booking.requiredAdvancePkr.toLocaleString('en-PK')}).`,
+          );
+        }
+
+        const proof = await tx.bookingPaymentProof.create({
+          data: {
+            bookingId: booking.id,
+            payerRef: input.payerRef?.trim() || null,
+            payerClubName: resolvedPayerClubName,
+            paymentStage: PaymentStage.ADVANCE,
+            paymentMethod: input.paymentMethod,
+            transactionId: input.transactionId?.trim() || null,
+            receiptS3Key: input.receiptS3Key?.trim() || null,
+            claimedAmountPkr: isPayAtGround ? 0 : input.claimedAmountPkr,
+            verificationStatus: ProofVerificationStatus.PENDING,
+            actorJson: input.actor
+              ? (input.actor as unknown as Prisma.InputJsonValue)
+              : Prisma.JsonNull,
+            notes: input.notes?.trim() || null,
+          },
+        });
+
+        let updatedBooking;
+        if (willCompleteAllPayers) {
+          assertBookingTransition(
+            BookingStatus.HELD,
+            BookingStatus.PENDING_OWNER_APPROVAL,
+          );
+          updatedBooking = await tx.booking.update({
+            where: { id: booking.id },
+            data: {
+              status: BookingStatus.PENDING_OWNER_APPROVAL,
+              paymentStatus: isPayAtGround
+                ? PaymentStatus.PAY_AT_GROUND
+                : PaymentStatus.PROOF_SUBMITTED,
+              holdExpiresAt: null,
+              approvalDeadline,
+            },
+          });
+
+          // Notify Ground Owner via transactional outbox when ready for review
+          await tx.outboxEvent.create({
+            data: {
+              eventType: 'booking.payment_submitted',
+              targetType: 'email',
+              payloadJson: {
+                to: booking.ground.owner.email,
+                subject: `New Booking Approval Required: ${booking.bookingCode} (${booking.ground.name})`,
+                text: [
+                  `Assalam-o-Alaikum ${booking.ground.owner.fullName},`,
+                  '',
+                  `A booking request for ${booking.ground.name} is ready for your verification.`,
+                  `Booking Code: ${booking.bookingCode}`,
+                  `Customer: ${customer.name} (${customer.phone})`,
+                  `Date: ${booking.slotDate.toISOString().slice(0, 10)}`,
+                  `Submitted Advance Total: PKR ${combinedClaimedPkr.toLocaleString('en-PK')} (${nextCount} payer${nextCount > 1 ? 's' : ''})`,
+                  `Please review and approve/reject inside your CricEco Owner Portal within 6 hours.`,
+                ].join('\n'),
+              },
+            },
+          });
+        } else {
+          // Multi-payer split: Club 1 paid, still awaiting remaining club(s) within the 30-min hold
+          updatedBooking = await tx.booking.update({
+            where: { id: booking.id },
+            data: {
+              paymentStatus: PaymentStatus.PROOF_SUBMITTED,
+            },
+          });
+        }
+
+        // Notify Partner App via HMAC-signed webhook outbox for EVERY payer submission
         if (booking.apiClientId) {
           await tx.outboxEvent.create({
             data: {
@@ -375,8 +596,16 @@ export class BookingsUseCase {
                 bookingId: booking.id,
                 bookingCode: booking.bookingCode,
                 externalRefId: booking.externalRefId,
-                status: nextBooking.status,
-                paymentStatus: nextBooking.paymentStatus,
+                status: updatedBooking.status,
+                paymentStatus: updatedBooking.paymentStatus,
+                proofId: proof.id,
+                payerRef: proof.payerRef,
+                payerClubName: proof.payerClubName,
+                claimedAmountPkr: proof.claimedAmountPkr,
+                actor: input.actor ?? null,
+                submittedPayersCount: nextCount,
+                expectedPayersCount: locked.expected_payers_count,
+                allPayersSubmitted: willCompleteAllPayers,
                 groundId: booking.groundId,
                 slotDate: booking.slotDate.toISOString().slice(0, 10),
                 timestamp: now.toISOString(),
@@ -385,45 +614,69 @@ export class BookingsUseCase {
           });
         }
 
-        return { booking: nextBooking, proof };
+        return {
+          proof,
+          booking: updatedBooking,
+          submittedPayersCount: nextCount,
+          expectedPayersCount: locked.expected_payers_count,
+          allPayersSubmitted: willCompleteAllPayers,
+        };
       });
 
       return {
-        bookingId: updated.booking.id,
-        bookingCode: updated.booking.bookingCode,
-        status: updated.booking.status,
-        paymentStatus: updated.booking.paymentStatus,
-        approvalDeadline: updated.booking.approvalDeadline,
-        proofId: updated.proof.id,
+        bookingId: result.booking.id,
+        bookingCode: result.booking.bookingCode,
+        status: result.booking.status,
+        paymentStatus: result.booking.paymentStatus,
+        holdExpiresAt: result.booking.holdExpiresAt,
+        approvalDeadline: result.booking.approvalDeadline,
+        proofId: result.proof.id,
+        payerRef: result.proof.payerRef,
+        payerClubName: result.proof.payerClubName,
+        claimedAmountPkr: result.proof.claimedAmountPkr,
+        submittedPayersCount: result.submittedPayersCount,
+        expectedPayersCount: result.expectedPayersCount,
+        allPayersSubmitted: result.allPayersSubmitted,
       };
     } catch (err) {
-      if (extractPgErrorCode(err) === '23505') {
+      const pg = extractPgErrorCode(err);
+      if (pg.code === '23505') {
+        if (pg.constraint === 'booking_payment_proofs_booking_payer_advance_uniq') {
+          throw new ValidationDomainError(
+            `A payment proof for payerRef "${input.payerRef}" has already been submitted for this booking.`,
+          );
+        }
         throw new DuplicateTransactionIdError();
       }
       throw err;
     }
   }
 
+  /**
+   * Public web tracking lookup by bookingCode.
+   * Security S2: Never exposes internal bookingId UUID or raw Transaction IDs publicly.
+   */
   async trackByBookingCode(bookingCode: string) {
-    const normalized = bookingCode.trim().toUpperCase();
     const booking = await this.prisma.booking.findUnique({
-      where: { bookingCode: normalized },
+      where: { bookingCode: bookingCode.trim().toUpperCase() },
       include: {
         ground: { include: { city: true, owner: true } },
         paymentProofs: { orderBy: { createdAt: 'desc' }, take: 1 },
       },
     });
     if (!booking) {
-      throw new EntityNotFoundError(`No booking found with code "${normalized}".`);
+      throw new EntityNotFoundError(`No booking found with code "${bookingCode}".`);
     }
 
     const customer = booking.customerSnapshot as unknown as CustomerSnapshot;
-    const ownerPaymentAccounts = Array.isArray(booking.ground.owner.paymentAccounts)
-      ? (booking.ground.owner.paymentAccounts as unknown as OwnerPaymentAccount[])
-      : [];
+    const paymentAccounts =
+      booking.source === BookingSource.WEB_DIRECT && booking.status === BookingStatus.HELD
+        ? Array.isArray(booking.ground.owner.paymentAccounts)
+          ? (booking.ground.owner.paymentAccounts as unknown as OwnerPaymentAccount[])
+          : []
+        : [];
 
     return {
-      bookingId: booking.id,
       bookingCode: booking.bookingCode,
       status: booking.status,
       paymentStatus: booking.paymentStatus,
@@ -435,34 +688,31 @@ export class BookingsUseCase {
       requiredAdvancePkr: booking.requiredAdvancePkr,
       verifiedPaidPkr: booking.verifiedPaidPkr,
       balanceDuePkr: booking.balanceDuePkr,
+      ground: {
+        id: booking.ground.id,
+        name: booking.ground.name,
+        cityName: booking.ground.city.name,
+        area: booking.ground.area,
+        address: booking.ground.address,
+      },
+      customer: {
+        name: maskDisplayName(customer.name),
+        clubName: customer.clubName ?? null,
+      },
       holdExpiresAt: booking.holdExpiresAt,
       approvalDeadline: booking.approvalDeadline,
       rejectionReason: booking.rejectionReason,
       cancellationReason: booking.cancellationReason,
-      customer: {
-        name: customer.name,
-        clubName: customer.clubName ?? null,
-        opponentClubName: customer.opponentClubName ?? null,
-      },
-      ground: {
-        id: booking.ground.id,
-        name: booking.ground.name,
-        area: booking.ground.area,
-        address: booking.ground.address,
-        cityName: booking.ground.city.name,
-        paymentPolicy: booking.ground.paymentPolicy,
-        advancePercent: booking.ground.advancePercent,
-      },
-      ownerPaymentAccounts:
-        booking.status === BookingStatus.HELD ? ownerPaymentAccounts : [],
+      cancelledBy: booking.cancelledBy,
       latestProof: booking.paymentProofs[0]
         ? {
             paymentMethod: booking.paymentProofs[0].paymentMethod,
-            transactionId: booking.paymentProofs[0].transactionId,
             claimedAmountPkr: booking.paymentProofs[0].claimedAmountPkr,
             verificationStatus: booking.paymentProofs[0].verificationStatus,
+            submittedAt: booking.paymentProofs[0].createdAt,
           }
         : null,
+      ownerPaymentAccounts: paymentAccounts,
       createdAt: booking.createdAt,
     };
   }
@@ -472,20 +722,42 @@ export class BookingsUseCase {
     bookingId?: string;
     externalRefId?: string;
   }) {
-    const booking = await this.prisma.booking.findFirst({
-      where: {
-        apiClientId: params.apiClientId,
-        ...(params.bookingId ? { id: params.bookingId } : {}),
-        ...(params.externalRefId ? { externalRefId: params.externalRefId } : {}),
-      },
-      include: {
-        ground: { include: { city: true } },
-        paymentProofs: { orderBy: { createdAt: 'desc' }, take: 1 },
-      },
-    });
+    let booking;
+    if (params.bookingId) {
+      booking = await this.prisma.booking.findFirst({
+        where: { apiClientId: params.apiClientId, id: params.bookingId },
+        include: {
+          ground: { include: { city: true } },
+          paymentProofs: { orderBy: { createdAt: 'desc' } },
+          refunds: { orderBy: { createdAt: 'desc' } },
+        },
+      });
+    } else if (params.externalRefId) {
+      // Deterministic ordering (Audit GA-10): prefer active booking first, then newest createdAt
+      const candidates = await this.prisma.booking.findMany({
+        where: { apiClientId: params.apiClientId, externalRefId: params.externalRefId },
+        include: {
+          ground: { include: { city: true } },
+          paymentProofs: { orderBy: { createdAt: 'desc' } },
+          refunds: { orderBy: { createdAt: 'desc' } },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 10,
+      });
+      const activeStatuses = new Set<string>([
+        BookingStatus.HELD,
+        BookingStatus.PENDING_OWNER_APPROVAL,
+        BookingStatus.CONFIRMED,
+      ]);
+      booking = candidates.find((c) => activeStatuses.has(c.status)) ?? candidates[0] ?? null;
+    }
+
     if (!booking) {
       throw new EntityNotFoundError('Partner booking not found.');
     }
+
+    const latestProof = booking.paymentProofs[0] ?? null;
+
     return {
       bookingId: booking.id,
       bookingCode: booking.bookingCode,
@@ -502,40 +774,170 @@ export class BookingsUseCase {
       requiredAdvancePkr: booking.requiredAdvancePkr,
       verifiedPaidPkr: booking.verifiedPaidPkr,
       balanceDuePkr: booking.balanceDuePkr,
+      expectedPayersCount: booking.expectedPayersCount,
+      paymentShares: (booking.paymentSharesJson as unknown as BookingPaymentShare[] | null) ?? null,
+      holdActor: (booking.holdActorJson as unknown as BookingActor | null) ?? null,
       holdExpiresAt: booking.holdExpiresAt,
+      approvalDeadline: booking.approvalDeadline,
       rejectionReason: booking.rejectionReason,
       cancellationReason: booking.cancellationReason,
-      latestProof: booking.paymentProofs[0]
+      cancelledBy: booking.cancelledBy,
+      cancelledByActor: (booking.cancelledByActorJson as unknown as BookingActor | null) ?? null,
+      cancelledAt: booking.cancelledAt,
+      latestProof: latestProof
         ? {
-            id: booking.paymentProofs[0].id,
-            paymentMethod: booking.paymentProofs[0].paymentMethod,
-            transactionId: booking.paymentProofs[0].transactionId,
-            verificationStatus: booking.paymentProofs[0].verificationStatus,
+            id: latestProof.id,
+            payerRef: latestProof.payerRef,
+            payerClubName: latestProof.payerClubName,
+            paymentStage: latestProof.paymentStage,
+            paymentMethod: latestProof.paymentMethod,
+            transactionId: latestProof.transactionId,
+            claimedAmountPkr: latestProof.claimedAmountPkr,
+            verificationStatus: latestProof.verificationStatus,
+            actor: (latestProof.actorJson as unknown as BookingActor | null) ?? null,
           }
         : null,
+      payments: booking.paymentProofs.map((p) => ({
+        id: p.id,
+        payerRef: p.payerRef,
+        payerClubName: p.payerClubName,
+        paymentStage: p.paymentStage,
+        paymentMethod: p.paymentMethod,
+        transactionId: p.transactionId,
+        claimedAmountPkr: p.claimedAmountPkr,
+        verificationStatus: p.verificationStatus,
+        verifiedAt: p.verifiedAt,
+        actor: (p.actorJson as unknown as BookingActor | null) ?? null,
+        notes: p.notes,
+        createdAt: p.createdAt,
+      })),
+      refunds: booking.refunds.map((r) => ({
+        id: r.id,
+        proofId: r.proofId,
+        payerRef: r.payerRef,
+        payerClubName: r.payerClubName,
+        amountPkr: r.amountPkr,
+        cancellationFeePkr: r.cancellationFeePkr,
+        netRefundPkr: r.netRefundPkr,
+        status: r.status,
+        reason: r.reason,
+        refundTransactionId: r.refundTransactionId,
+        initiatedAt: r.initiatedAt,
+        completedAt: r.completedAt,
+        notes: r.notes,
+        updatedAt: r.updatedAt,
+      })),
+      createdAt: booking.createdAt,
       updatedAt: booking.updatedAt,
     };
   }
 
-  async cancelPartnerBooking(apiClientId: string, bookingId: string, reason: string) {
+  async cancelPartnerBooking(
+    apiClientId: string,
+    bookingId: string,
+    input: CancelBookingInput,
+  ) {
     const booking = await this.prisma.booking.findFirst({
       where: { id: bookingId, apiClientId },
-      include: { ground: { include: { owner: true } } },
+      include: {
+        ground: { include: { owner: true } },
+        paymentProofs: {
+          where: {
+            verificationStatus: {
+              in: [ProofVerificationStatus.PENDING, ProofVerificationStatus.VERIFIED],
+            },
+          },
+        },
+      },
     });
     if (!booking) throw new EntityNotFoundError('Partner booking not found.');
 
     assertBookingTransition(booking.status as BookingStatus, BookingStatus.CANCELLED);
 
-    const updated = await this.prisma.$transaction(async (tx) => {
-      const next = await tx.booking.update({
-        where: { id: booking.id },
+    const now = new Date();
+    const reasonTrimmed = input.reason.trim();
+
+    const { updated, refundsCreatedCount } = await this.prisma.$transaction(async (tx) => {
+      // Atomic conditional transition eliminates approve/cancel race (Audit R4)
+      const atomic = await tx.booking.updateMany({
+        where: { id: booking.id, status: booking.status },
         data: {
           status: BookingStatus.CANCELLED,
-          cancellationReason: reason.trim(),
+          cancellationReason: reasonTrimmed,
+          cancelledBy: BookingCancelledBy.PARTNER,
+          cancelledByActorJson: input.actor
+            ? (input.actor as unknown as Prisma.InputJsonValue)
+            : Prisma.JsonNull,
+          cancelledAt: now,
           holdExpiresAt: null,
           approvalDeadline: null,
         },
       });
+      if (atomic.count === 0) {
+        throw new InvalidStateTransitionError(booking.status, BookingStatus.CANCELLED);
+      }
+
+      // Free up Transaction IDs on pending proofs (Audit GA-12)
+      await tx.bookingPaymentProof.updateMany({
+        where: { bookingId: booking.id, verificationStatus: ProofVerificationStatus.PENDING },
+        data: {
+          verificationStatus: ProofVerificationStatus.VOIDED,
+          notes: `Cancelled by partner: ${reasonTrimmed}`,
+        },
+      });
+
+      // Void unbilled/invoiced commission ledger entry on cancelled booking
+      await tx.commissionLedger.updateMany({
+        where: {
+          bookingId: booking.id,
+          settlementStatus: { not: CommissionSettlementStatus.PAID },
+        },
+        data: { settlementStatus: CommissionSettlementStatus.VOIDED },
+      });
+
+      // Create pending refund entries for any club that already paid/submitted non-cash money (Audit GA-4)
+      let refundsCreated = 0;
+      for (const proof of booking.paymentProofs) {
+        if (proof.claimedAmountPkr > 0 && proof.paymentMethod !== PaymentMethod.CASH_AT_GROUND) {
+          await tx.bookingRefund.create({
+            data: {
+              bookingId: booking.id,
+              proofId: proof.id,
+              payerRef: proof.payerRef,
+              payerClubName: proof.payerClubName,
+              amountPkr: proof.claimedAmountPkr,
+              cancellationFeePkr: 0,
+              netRefundPkr: proof.claimedAmountPkr,
+              status: RefundStatus.PENDING,
+              reason: `Partner cancelled booking: ${reasonTrimmed}`,
+            },
+          });
+          refundsCreated += 1;
+        }
+      }
+
+      // Notify Ground Owner if booking had already reached pending/confirmed
+      if (booking.status !== BookingStatus.HELD) {
+        await tx.outboxEvent.create({
+          data: {
+            eventType: 'booking.cancelled',
+            targetType: 'email',
+            payloadJson: {
+              to: booking.ground.owner.email,
+              subject: `Booking Cancelled: ${booking.bookingCode} (${booking.ground.name})`,
+              text: [
+                `Assalam-o-Alaikum ${booking.ground.owner.fullName},`,
+                '',
+                `Booking ${booking.bookingCode} at ${booking.ground.name} has been cancelled by the customer/partner.`,
+                `Reason: ${reasonTrimmed}`,
+                refundsCreated > 0
+                  ? `${refundsCreated} pending refund item(s) have been logged in your Owner Portal Refunds queue.`
+                  : 'No refund action is required.',
+              ].join('\n'),
+            },
+          },
+        });
+      }
 
       await tx.outboxEvent.create({
         data: {
@@ -548,20 +950,29 @@ export class BookingsUseCase {
             bookingCode: booking.bookingCode,
             externalRefId: booking.externalRefId,
             status: BookingStatus.CANCELLED,
-            cancellationReason: next.cancellationReason,
-            timestamp: new Date().toISOString(),
+            cancelledBy: BookingCancelledBy.PARTNER,
+            cancelledByActor: input.actor ?? null,
+            cancellationReason: reasonTrimmed,
+            cancelledAt: now.toISOString(),
+            refundsCreatedCount: refundsCreated,
+            timestamp: now.toISOString(),
           },
         },
       });
 
-      return next;
+      const refreshed = await tx.booking.findUniqueOrThrow({ where: { id: booking.id } });
+      return { updated: refreshed, refundsCreatedCount: refundsCreated };
     });
 
     return {
       bookingId: updated.id,
       bookingCode: updated.bookingCode,
       status: updated.status,
+      cancelledBy: updated.cancelledBy,
+      cancelledByActor: input.actor ?? null,
       cancellationReason: updated.cancellationReason,
+      cancelledAt: updated.cancelledAt,
+      refundsCreatedCount,
     };
   }
 }

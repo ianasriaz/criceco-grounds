@@ -56,6 +56,25 @@ export enum ProofVerificationStatus {
   PENDING = 'pending',
   VERIFIED = 'verified',
   REJECTED = 'rejected',
+  VOIDED = 'voided',
+}
+
+export enum PaymentStage {
+  ADVANCE = 'advance',
+  BALANCE = 'balance',
+}
+
+export enum RefundStatus {
+  PENDING = 'pending',
+  INITIATED = 'initiated',
+  COMPLETED = 'completed',
+  DISPUTED = 'disputed',
+}
+
+export enum BookingCancelledBy {
+  PARTNER = 'partner',
+  OWNER = 'owner',
+  ADMIN = 'admin',
 }
 
 export enum BookingSource {
@@ -98,6 +117,7 @@ export enum CommissionSettlementStatus {
   UNBILLED = 'unbilled',
   INVOICED = 'invoiced',
   PAID = 'paid',
+  VOIDED = 'voided',
 }
 
 export enum ApiClientStatus {

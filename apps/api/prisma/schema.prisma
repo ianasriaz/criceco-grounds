@@ -30,15 +30,18 @@ model City {
 }
 
 model ApiClient {
-  id               String    @id @default(uuid()) @db.Uuid
-  name             String
-  clientId         String    @unique @map("client_id")
-  apiKeyHash       String    @map("api_key_hash")
-  webhookUrl       String?   @map("webhook_url")
-  webhookSecretEnc String?   @map("webhook_secret_enc")
-  status           String    @default("active")
-  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz
-  revokedAt        DateTime? @map("revoked_at") @db.Timestamptz
+  id                       String    @id @default(uuid()) @db.Uuid
+  name                     String
+  clientId                 String    @unique @map("client_id")
+  apiKeyHash               String    @map("api_key_hash")
+  previousApiKeyHash       String?   @map("previous_api_key_hash")
+  webhookUrl               String?   @map("webhook_url")
+  webhookSecretEnc         String?   @map("webhook_secret_enc")
+  previousWebhookSecretEnc String?   @map("previous_webhook_secret_enc")
+  keyRotatedAt             DateTime? @map("key_rotated_at") @db.Timestamptz
+  status                   String    @default("active")
+  createdAt                DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  revokedAt                DateTime? @map("revoked_at") @db.Timestamptz
 
   bookings     Booking[]
   outboxEvents OutboxEvent[]
@@ -177,32 +180,39 @@ model SlotOverride {
 }
 
 model Booking {
-  id                 String    @id @default(uuid()) @db.Uuid
-  bookingCode        String    @unique @map("booking_code")
-  groundId           String    @map("ground_id") @db.Uuid
-  apiClientId        String?   @map("api_client_id") @db.Uuid
-  source             String
-  externalRefId      String?   @map("external_ref_id")
-  status             String    @default("held")
-  slotDate           DateTime  @map("slot_date") @db.Date
-  slotStart          DateTime  @map("slot_start") @db.Timestamptz
-  slotEnd            DateTime  @map("slot_end") @db.Timestamptz
-  totalPricePkr      Int       @map("total_price_pkr")
-  requiredAdvancePkr Int       @map("required_advance_pkr")
-  verifiedPaidPkr    Int       @default(0) @map("verified_paid_pkr")
-  balanceDuePkr      Int       @map("balance_due_pkr")
-  paymentStatus      String    @default("unpaid") @map("payment_status")
-  customerSnapshot   Json      @map("customer_snapshot")
-  holdExpiresAt      DateTime? @map("hold_expires_at") @db.Timestamptz
-  approvalDeadline   DateTime? @map("approval_deadline") @db.Timestamptz
-  rejectionReason    String?   @map("rejection_reason")
-  cancellationReason String?   @map("cancellation_reason")
-  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz
-  updatedAt          DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+  id                   String    @id @default(uuid()) @db.Uuid
+  bookingCode          String    @unique @map("booking_code")
+  groundId             String    @map("ground_id") @db.Uuid
+  apiClientId          String?   @map("api_client_id") @db.Uuid
+  source               String
+  externalRefId        String?   @map("external_ref_id")
+  status               String    @default("held")
+  slotDate             DateTime  @map("slot_date") @db.Date
+  slotStart            DateTime  @map("slot_start") @db.Timestamptz
+  slotEnd              DateTime  @map("slot_end") @db.Timestamptz
+  totalPricePkr        Int       @map("total_price_pkr")
+  requiredAdvancePkr   Int       @map("required_advance_pkr")
+  verifiedPaidPkr      Int       @default(0) @map("verified_paid_pkr")
+  balanceDuePkr        Int       @map("balance_due_pkr")
+  paymentStatus        String    @default("unpaid") @map("payment_status")
+  customerSnapshot     Json      @map("customer_snapshot")
+  expectedPayersCount  Int       @default(1) @map("expected_payers_count")
+  paymentSharesJson    Json?     @map("payment_shares_json")
+  holdActorJson        Json?     @map("hold_actor_json")
+  holdExpiresAt        DateTime? @map("hold_expires_at") @db.Timestamptz
+  approvalDeadline     DateTime? @map("approval_deadline") @db.Timestamptz
+  rejectionReason      String?   @map("rejection_reason")
+  cancellationReason   String?   @map("cancellation_reason")
+  cancelledBy          String?   @map("cancelled_by")
+  cancelledByActorJson Json?     @map("cancelled_by_actor_json")
+  cancelledAt          DateTime? @map("cancelled_at") @db.Timestamptz
+  createdAt            DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt            DateTime  @updatedAt @map("updated_at") @db.Timestamptz
 
   ground          Ground                @relation(fields: [groundId], references: [id], onDelete: Restrict)
   apiClient       ApiClient?            @relation(fields: [apiClientId], references: [id], onDelete: SetNull)
   paymentProofs   BookingPaymentProof[]
+  refunds         BookingRefund[]
   commissionEntry CommissionLedger?
 
   @@index([groundId, slotDate, status])
@@ -215,6 +225,9 @@ model Booking {
 model BookingPaymentProof {
   id                 String    @id @default(uuid()) @db.Uuid
   bookingId          String    @map("booking_id") @db.Uuid
+  payerRef           String?   @map("payer_ref")
+  payerClubName      String?   @map("payer_club_name")
+  paymentStage       String    @default("advance") @map("payment_stage")
   paymentMethod      String    @map("payment_method")
   transactionId      String?   @map("transaction_id")
   receiptS3Key       String?   @map("receipt_s3_key")
@@ -222,13 +235,58 @@ model BookingPaymentProof {
   verificationStatus String    @default("pending") @map("verification_status")
   verifiedByOwnerSub String?   @map("verified_by_owner_sub")
   verifiedAt         DateTime? @map("verified_at") @db.Timestamptz
+  actorJson          Json?     @map("actor_json")
   notes              String?
   createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
-  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  booking Booking         @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  refunds BookingRefund[]
 
   @@index([bookingId])
   @@map("booking_payment_proofs")
+}
+
+model BookingRefund {
+  id                  String    @id @default(uuid()) @db.Uuid
+  bookingId           String    @map("booking_id") @db.Uuid
+  proofId             String?   @map("proof_id") @db.Uuid
+  payerRef            String?   @map("payer_ref")
+  payerClubName       String?   @map("payer_club_name")
+  amountPkr           Int       @map("amount_pkr")
+  cancellationFeePkr  Int       @default(0) @map("cancellation_fee_pkr")
+  netRefundPkr        Int       @map("net_refund_pkr")
+  status              String    @default("pending")
+  reason              String
+  refundTransactionId String?   @map("refund_transaction_id")
+  refundReceiptS3Key  String?   @map("refund_receipt_s3_key")
+  processedBySub      String?   @map("processed_by_sub")
+  notes               String?
+  initiatedAt         DateTime? @map("initiated_at") @db.Timestamptz
+  completedAt         DateTime? @map("completed_at") @db.Timestamptz
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt           DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  booking Booking              @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  proof   BookingPaymentProof? @relation(fields: [proofId], references: [id], onDelete: SetNull)
+
+  @@index([bookingId])
+  @@index([status])
+  @@map("booking_refunds")
+}
+
+model IdempotencyKey {
+  id             String   @id @default(uuid()) @db.Uuid
+  scope          String
+  idempotencyKey String   @map("idempotency_key")
+  requestHash    String   @map("request_hash")
+  statusCode     Int      @map("status_code")
+  responseJson   Json     @map("response_json")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+  expiresAt      DateTime @map("expires_at") @db.Timestamptz
+
+  @@unique([scope, idempotencyKey])
+  @@index([expiresAt])
+  @@map("idempotency_keys")
 }
 
 model CommissionLedger {
@@ -259,6 +317,7 @@ model OutboxEvent {
   status      String    @default("pending")
   attempts    Int       @default(0)
   nextRetryAt DateTime  @default(now()) @map("next_retry_at") @db.Timestamptz
+  lockedUntil DateTime? @map("locked_until") @db.Timestamptz
   lastError   String?   @map("last_error")
   deliveredAt DateTime? @map("delivered_at") @db.Timestamptz
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz

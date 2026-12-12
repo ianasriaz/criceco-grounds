@@ -7,6 +7,8 @@ export interface PaymentProofCandidate {
   claimedAmountPkr: number;
   requiredAdvancePkr: number;
   groundPolicy: PaymentPolicyType;
+  /** Optional override for minimum required amount (e.g. a single club's share in a 2-club split booking). */
+  minimumRequiredAmountPkr?: number;
 }
 
 /**

@@ -7,7 +7,7 @@ Standalone AWS microservice & web platform for managing local Pakistani cricket 
 - **`apps/api`** — NestJS 11 + TypeScript (Hexagonal / Clean Architecture: `domain` -> `application` -> `infrastructure` -> `interfaces`) + Prisma + PostgreSQL 17 (`btree_gist` exclusion constraint against double-booking & unique Transaction ID anti-fraud index).
 - **`apps/web`** — Next.js 15 App Router + Tailwind CSS with 1:1 **CricEco Design System** parity (`#092328`, `#12544F`, `#3A9A72`, `#8BBB92`, `#F3F7F5`, Sora + Manrope, Lucide icons).
 - **`packages/shared`** — Shared TypeScript enums, integer PKR money/commission helpers, Zod schemas, and CricEco design tokens.
-- **`infra/terraform`** — Modular AWS Infrastructure as Code (Phase 4: VPC, RDS PostgreSQL 17, Cognito, S3 + CloudFront, ECR + App Runner, SES, EventBridge Scheduler, CloudWatch).
+- **`infra/cdk`** — Modular AWS CDK (TypeScript) Infrastructure as Code: Zero-NAT VPC, RDS PostgreSQL 17, Amazon Cognito, S3 + CloudFront OAC, ECR + ECS Fargate + ALB + CloudFront HTTPS, AWS Amplify (Next.js SSR), EventBridge 1-min Lambda worker, Secrets Manager, CloudWatch Dashboard & Alarms, and GitHub Actions OIDC CI/CD.
 
 ## Local Quickstart
 

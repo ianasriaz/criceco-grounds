@@ -1,18 +1,27 @@
 import * as crypto from 'crypto';
 import { Inject, Injectable } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import {
   ApiClientStatus,
+  BookingCancelledBy,
   BookingStatus,
   CommissionSettlementStatus,
   CreateApiClientInput,
   CustomerSnapshot,
+  ProofVerificationStatus,
+  RefundStatus,
+  RotateApiClientInput,
   UpdateApiClientInput,
 } from '@criceco/shared';
 import {
   EntityNotFoundError,
+  InvalidStateTransitionError,
   ValidationDomainError,
 } from '../../../domain/errors/domain.error';
+import { assertBookingTransition } from '../../../domain/policies/booking-state.policy';
 import { PrismaService } from '../../../infrastructure/persistence/prisma.service';
+import { encryptWebhookSecret } from '../../../infrastructure/security/webhook-secret-crypto';
+import { AuthenticatedPrincipal } from '../../ports/auth.port';
 import { StoragePort } from '../../ports/storage.port';
 import { PORT_TOKENS } from '../../ports/tokens';
 
@@ -24,8 +33,17 @@ export function hashApiKey(rawKey: string): string {
 export class AdminOperationsUseCase {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly config: ConfigService,
     @Inject(PORT_TOKENS.STORAGE) private readonly storage: StoragePort,
   ) {}
+
+  private getWebhookEncryptionKey(): string {
+    return (
+      this.config.get<string>('WEBHOOK_ENCRYPTION_KEY') ??
+      this.config.get<string>('INTERNAL_JOB_SECRET') ??
+      'dev-webhook-enc-key'
+    );
+  }
 
   async listAllBookings(status?: BookingStatus) {
     const rows = await this.prisma.booking.findMany({
@@ -115,7 +133,7 @@ export class AdminOperationsUseCase {
         clientId: input.clientId.trim(),
         apiKeyHash: hashApiKey(rawApiKey),
         webhookUrl: input.webhookUrl?.trim() || null,
-        webhookSecretEnc: rawWebhookSecret,
+        webhookSecretEnc: encryptWebhookSecret(rawWebhookSecret, this.getWebhookEncryptionKey()),
         status: ApiClientStatus.ACTIVE,
       },
     });
@@ -158,6 +176,158 @@ export class AdminOperationsUseCase {
       webhookUrl: updated.webhookUrl,
       status: updated.status,
       revokedAt: updated.revokedAt,
+    };
+  }
+
+  async rotateApiClientCredentials(id: string, input: RotateApiClientInput) {
+    const existing = await this.prisma.apiClient.findUnique({ where: { id } });
+    if (!existing) throw new EntityNotFoundError('Partner API client not found.');
+
+    const nextApiKey = input.rotateApiKey
+      ? `ce_live_${crypto.randomBytes(24).toString('hex')}`
+      : undefined;
+    const nextWebhookSecret = input.rotateWebhookSecret
+      ? `whsec_${crypto.randomBytes(24).toString('hex')}`
+      : undefined;
+    const encKey = this.getWebhookEncryptionKey();
+
+    const updated = await this.prisma.apiClient.update({
+      where: { id },
+      data: {
+        ...(nextApiKey
+          ? {
+              apiKeyHash: hashApiKey(nextApiKey),
+              previousApiKeyHash: input.revokePreviousImmediately ? null : existing.apiKeyHash,
+              keyRotatedAt: new Date(),
+            }
+          : {}),
+        ...(nextWebhookSecret
+          ? {
+              webhookSecretEnc: encryptWebhookSecret(nextWebhookSecret, encKey),
+              previousWebhookSecretEnc: input.revokePreviousImmediately
+                ? null
+                : existing.webhookSecretEnc,
+            }
+          : {}),
+      },
+    });
+
+    return {
+      id: updated.id,
+      clientId: updated.clientId,
+      name: updated.name,
+      apiKey: nextApiKey ?? null,
+      webhookSecret: nextWebhookSecret ?? null,
+      previousKeyGraceHours: input.revokePreviousImmediately ? 0 : 24,
+      keyRotatedAt: updated.keyRotatedAt,
+    };
+  }
+
+  async cancelBookingAsAdmin(
+    principal: AuthenticatedPrincipal,
+    bookingId: string,
+    reason: string,
+  ) {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: {
+        paymentProofs: {
+          where: {
+            verificationStatus: {
+              in: [ProofVerificationStatus.PENDING, ProofVerificationStatus.VERIFIED],
+            },
+          },
+        },
+      },
+    });
+    if (!booking) throw new EntityNotFoundError('Booking not found.');
+
+    assertBookingTransition(booking.status as BookingStatus, BookingStatus.CANCELLED);
+
+    const now = new Date();
+    const actor = { name: principal.fullName ?? principal.email, role: 'platform_admin' };
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const atomic = await tx.booking.updateMany({
+        where: { id: booking.id, status: booking.status },
+        data: {
+          status: BookingStatus.CANCELLED,
+          cancellationReason: reason.trim(),
+          cancelledBy: BookingCancelledBy.ADMIN,
+          cancelledByActorJson: actor,
+          cancelledAt: now,
+          holdExpiresAt: null,
+          approvalDeadline: null,
+        },
+      });
+      if (atomic.count === 0) {
+        throw new InvalidStateTransitionError(booking.status, BookingStatus.CANCELLED);
+      }
+
+      // Void pending proofs so genuine Transaction IDs are freed immediately
+      await tx.bookingPaymentProof.updateMany({
+        where: { bookingId: booking.id, verificationStatus: ProofVerificationStatus.PENDING },
+        data: { verificationStatus: ProofVerificationStatus.VOIDED, notes: `Admin cancelled: ${reason.trim()}` },
+      });
+
+      // Void commission ledger if confirmed booking was cancelled
+      await tx.commissionLedger.updateMany({
+        where: { bookingId: booking.id, settlementStatus: { not: CommissionSettlementStatus.PAID } },
+        data: { settlementStatus: CommissionSettlementStatus.VOIDED },
+      });
+
+      // Create pending refund entries for any proof where money was submitted/verified (0 cancellation fee on admin cancel)
+      for (const proof of booking.paymentProofs) {
+        if (proof.claimedAmountPkr > 0 && proof.paymentMethod !== 'cash_at_ground') {
+          await tx.bookingRefund.create({
+            data: {
+              bookingId: booking.id,
+              proofId: proof.id,
+              payerRef: proof.payerRef,
+              payerClubName: proof.payerClubName,
+              amountPkr: proof.claimedAmountPkr,
+              cancellationFeePkr: 0,
+              netRefundPkr: proof.claimedAmountPkr,
+              status: RefundStatus.PENDING,
+              reason: `Admin cancelled booking: ${reason.trim()}`,
+            },
+          });
+        }
+      }
+
+      if (booking.apiClientId) {
+        await tx.outboxEvent.create({
+          data: {
+            eventType: 'booking.cancelled',
+            targetType: 'webhook',
+            apiClientId: booking.apiClientId,
+            payloadJson: {
+              event: 'booking.cancelled',
+              bookingId: booking.id,
+              bookingCode: booking.bookingCode,
+              externalRefId: booking.externalRefId,
+              status: BookingStatus.CANCELLED,
+              cancelledBy: BookingCancelledBy.ADMIN,
+              cancelledByActor: actor,
+              cancellationReason: reason.trim(),
+              cancelledAt: now.toISOString(),
+              timestamp: now.toISOString(),
+            },
+          },
+        });
+      }
+
+      return tx.booking.findUniqueOrThrow({ where: { id: booking.id } });
+    });
+
+    return {
+      bookingId: updated.id,
+      bookingCode: updated.bookingCode,
+      status: updated.status,
+      cancelledBy: updated.cancelledBy,
+      cancelledByActor: actor,
+      cancellationReason: updated.cancellationReason,
+      cancelledAt: updated.cancelledAt,
     };
   }
 

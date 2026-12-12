@@ -18,6 +18,7 @@ build/
 
 # Local storage & uploads (dev stub)
 local_uploads/
+exports/
 
 # Logs
 *.log

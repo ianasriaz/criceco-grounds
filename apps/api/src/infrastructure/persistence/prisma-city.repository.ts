@@ -13,7 +13,7 @@ export class PrismaCityRepository implements CityRepositoryPort {
         where: { isActive: true, featuredRank: { not: null } },
         orderBy: [{ featuredRank: 'asc' }, { name: 'asc' }],
         take: limit,
-        select: { id: true, name: true, qualifier: true, province: true, featuredRank: true },
+        select: { id: true, geonamesId: true, name: true, qualifier: true, province: true, featuredRank: true },
       });
     }
 
@@ -28,14 +28,14 @@ export class PrismaCityRepository implements CityRepositoryPort {
       },
       orderBy: [{ featuredRank: 'asc' }, { name: 'asc' }],
       take: limit,
-      select: { id: true, name: true, qualifier: true, province: true, featuredRank: true },
+      select: { id: true, geonamesId: true, name: true, qualifier: true, province: true, featuredRank: true },
     });
   }
 
   async findById(id: number): Promise<CitySummary | null> {
     return this.prisma.city.findFirst({
       where: { id, isActive: true },
-      select: { id: true, name: true, qualifier: true, province: true, featuredRank: true },
+      select: { id: true, geonamesId: true, name: true, qualifier: true, province: true, featuredRank: true },
     });
   }
 }

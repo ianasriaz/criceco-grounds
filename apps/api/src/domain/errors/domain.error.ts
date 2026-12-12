@@ -70,3 +70,23 @@ export class InvalidStateTransitionError extends DomainError {
     super(`Cannot transition booking from "${from}" to "${to}".`, { from, to });
   }
 }
+
+export class IdempotencyConflictError extends DomainError {
+  readonly code = 'IDEMPOTENCY_CONFLICT';
+  readonly httpStatus = 409;
+
+  constructor(message = 'This Idempotency-Key was already used with a different request payload.') {
+    super(message);
+  }
+}
+
+export class RateLimitExceededError extends DomainError {
+  readonly code = 'RATE_LIMITED';
+  readonly httpStatus = 429;
+
+  constructor(retryAfterSeconds: number) {
+    super(`Too many requests. Please retry after ${retryAfterSeconds} seconds.`, {
+      retryAfterSeconds,
+    });
+  }
+}

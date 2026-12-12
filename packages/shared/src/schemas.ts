@@ -4,6 +4,7 @@ import {
   PaymentMethod,
   PaymentPolicyType,
   PitchType,
+  RefundStatus,
   SlotOverrideType,
 } from './enums';
 
@@ -43,6 +44,23 @@ export const customerSnapshotSchema = z.object({
 
 export type CustomerSnapshot = z.infer<typeof customerSnapshotSchema>;
 
+export const bookingActorSchema = z.object({
+  name: z.string().trim().min(2).max(100),
+  role: z.string().trim().min(2).max(60),
+  clubName: z.string().trim().max(100).optional(),
+});
+
+export type BookingActor = z.infer<typeof bookingActorSchema>;
+
+export const paymentShareSchema = z.object({
+  payerRef: z.string().trim().min(1).max(80),
+  clubName: z.string().trim().min(1).max(100),
+  expectedAdvancePkr: z.number().int().min(0),
+  expectedBalancePkr: z.number().int().min(0).optional(),
+});
+
+export type BookingPaymentShare = z.infer<typeof paymentShareSchema>;
+
 export const createGroundApplicationSchema = z.object({
   applicantName: z.string().trim().min(2).max(100),
   email: z.string().trim().email().max(254),
@@ -78,6 +96,9 @@ export const holdSlotSchema = z.object({
   endTime: z.string().regex(/^\d{2}:\d{2}$/, 'endTime must be HH:mm'),
   externalRefId: z.string().trim().max(120).optional(),
   customer: customerSnapshotSchema,
+  expectedPayersCount: z.number().int().min(1).max(4).optional(),
+  paymentShares: z.array(paymentShareSchema).min(1).max(4).optional(),
+  actor: bookingActorSchema.optional(),
 });
 
 export const submitPaymentProofSchema = z.object({
@@ -85,6 +106,9 @@ export const submitPaymentProofSchema = z.object({
   transactionId: z.string().trim().min(4).max(80).optional(),
   receiptS3Key: z.string().trim().min(3).max(300).optional(),
   claimedAmountPkr: z.number().int().min(0),
+  payerRef: z.string().trim().min(1).max(80).optional(),
+  payerClubName: z.string().trim().min(1).max(100).optional(),
+  actor: bookingActorSchema.optional(),
   notes: z.string().trim().max(300).optional(),
 });
 
@@ -155,6 +179,7 @@ export const updatePaymentAccountsSchema = z.object({
 
 export const rejectWithReasonSchema = z.object({
   reason: z.string().trim().min(3).max(400),
+  proofId: z.string().uuid().optional(),
 });
 
 export const createWalkInBookingSchema = z.object({
@@ -170,11 +195,34 @@ export const createWalkInBookingSchema = z.object({
 
 export const cancelBookingSchema = z.object({
   reason: z.string().trim().min(3).max(400),
+  actor: bookingActorSchema.optional(),
 });
 
 export const approveBookingSchema = z.object({
+  proofId: z.string().uuid().optional(),
   verifiedAmountPkr: z.number().int().min(0).optional(),
   notes: z.string().trim().max(300).optional(),
+});
+
+export const collectBalanceSchema = z.object({
+  payerRef: z.string().trim().min(1).max(80).optional(),
+  payerClubName: z.string().trim().min(1).max(100).optional(),
+  amountPkr: z.number().int().positive().optional(),
+  paymentMethod: z.nativeEnum(PaymentMethod).optional(),
+  notes: z.string().trim().max(300).optional(),
+});
+
+export const updateRefundSchema = z.object({
+  status: z.nativeEnum(RefundStatus),
+  refundTransactionId: z.string().trim().min(4).max(80).optional(),
+  refundReceiptS3Key: z.string().trim().min(3).max(300).optional(),
+  notes: z.string().trim().max(300).optional(),
+});
+
+export const rotateApiClientSchema = z.object({
+  rotateApiKey: z.boolean().default(true),
+  rotateWebhookSecret: z.boolean().default(true),
+  revokePreviousImmediately: z.boolean().default(false),
 });
 
 export const createApiClientSchema = z.object({
@@ -195,11 +243,15 @@ export const updateApiClientSchema = z.object({
 });
 
 export const updateCommissionStatusSchema = z.object({
-  settlementStatus: z.enum(['unbilled', 'invoiced', 'paid']),
+  settlementStatus: z.enum(['unbilled', 'invoiced', 'paid', 'voided']),
 });
 
 export type HoldSlotInput = z.infer<typeof holdSlotSchema>;
 export type SubmitPaymentProofInput = z.infer<typeof submitPaymentProofSchema>;
+export type CollectBalanceInput = z.infer<typeof collectBalanceSchema>;
+export type UpdateRefundInput = z.infer<typeof updateRefundSchema>;
+export type RotateApiClientInput = z.infer<typeof rotateApiClientSchema>;
+export type CancelBookingInput = z.infer<typeof cancelBookingSchema>;
 export type CreateWalkInBookingInput = z.infer<typeof createWalkInBookingSchema>;
 export type CreateApiClientInput = z.infer<typeof createApiClientSchema>;
 export type UpdateApiClientInput = z.infer<typeof updateApiClientSchema>;

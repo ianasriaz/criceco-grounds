@@ -7,10 +7,12 @@ import {
   CheckCircle2,
   Clock,
   ExternalLink,
+  RotateCcw,
+  UserCheck,
   Wallet,
   XCircle,
 } from 'lucide-react';
-import { BookingStatus, formatPkr, UserRole } from '@criceco/shared';
+import { BookingStatus, formatPkr, ProofVerificationStatus, UserRole } from '@criceco/shared';
 import { apiFetch, ApiClientError } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
 import { CePortalShell } from '@/components/portal/ce-portal-shell';
@@ -19,12 +21,32 @@ import { CeButton, CeCard, CeStatusChip } from '@/components/ui';
 interface OwnerDashboardStats {
   todayYmd: string;
   pendingApprovals: number;
+  pendingRefunds: number;
   todayConfirmed: number;
   activeGrounds: number;
   monthlyGrossPkr: number;
   monthlyVerifiedPaidPkr: number;
   cashBalanceDueAtGroundPkr: number;
   unbilledPlatformFeePkr: number;
+}
+
+interface ActorInfo {
+  name: string;
+  role: string;
+  clubName?: string;
+}
+
+interface PaymentProofItem {
+  id: string;
+  payerRef: string | null;
+  payerClubName: string | null;
+  paymentStage: string;
+  paymentMethod: string;
+  transactionId: string | null;
+  claimedAmountPkr: number;
+  verificationStatus: string;
+  actor: ActorInfo | null;
+  receiptPreviewUrl: string | null;
 }
 
 interface OwnerBookingRow {
@@ -37,23 +59,21 @@ interface OwnerBookingRow {
   requiredAdvancePkr: number;
   verifiedPaidPkr: number;
   balanceDuePkr: number;
-  customer: { name: string; phone: string; clubName?: string };
+  expectedPayersCount: number;
+  holdActor: ActorInfo | null;
+  customer: { name: string; phone: string; clubName?: string; opponentClubName?: string };
   ground: { id: string; name: string; cityName: string };
-  paymentProofs: {
-    id: string;
-    paymentMethod: string;
-    transactionId: string | null;
-    claimedAmountPkr: number;
-    receiptPreviewUrl: string | null;
-  }[];
+  paymentProofs: PaymentProofItem[];
 }
 
 export default function OwnerDashboardPage() {
   const { token } = useAuth();
   const [stats, setStats] = useState<OwnerDashboardStats | null>(null);
   const [queue, setQueue] = useState<OwnerBookingRow[]>([]);
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [rejectId, setRejectId] = useState<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [rejectTarget, setRejectTarget] = useState<{ bookingId: string; proofId?: string } | null>(
+    null,
+  );
   const [rejectReason, setRejectReason] = useState('');
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -79,45 +99,56 @@ export default function OwnerDashboardPage() {
     void load();
   }, [load]);
 
-  async function approve(id: string) {
+  async function approve(bookingId: string, proofId?: string) {
     if (!token) return;
-    setBusyId(id);
+    const key = proofId ? `${bookingId}:${proofId}` : bookingId;
+    setBusyKey(key);
     setError(null);
     setMessage(null);
     try {
-      const res = await apiFetch<{ bookingCode: string }>(`/owner/bookings/${id}/approve`, {
-        method: 'POST',
-        token,
-        body: {},
-      });
-      setMessage(`Booking ${res.bookingCode} verified and confirmed!`);
+      const res = await apiFetch<{ bookingCode: string; confirmed: boolean }>(
+        `/owner/bookings/${bookingId}/approve`,
+        {
+          method: 'POST',
+          token,
+          body: proofId ? { proofId } : {},
+        },
+      );
+      setMessage(
+        res.confirmed
+          ? `Booking ${res.bookingCode} verified and confirmed!`
+          : `Payment verified for ${res.bookingCode}. Waiting on remaining club proof verification.`,
+      );
       await load();
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Approval failed.');
     } finally {
-      setBusyId(null);
+      setBusyKey(null);
     }
   }
 
-  async function reject(id: string) {
-    if (!token || rejectReason.trim().length < 3) return;
-    setBusyId(id);
+  async function reject() {
+    if (!token || !rejectTarget || rejectReason.trim().length < 3) return;
+    setBusyKey(rejectTarget.bookingId);
     setError(null);
     setMessage(null);
     try {
-      await apiFetch(`/owner/bookings/${id}/reject`, {
+      await apiFetch(`/owner/bookings/${rejectTarget.bookingId}/reject`, {
         method: 'POST',
         token,
-        body: { reason: rejectReason.trim() },
+        body: {
+          reason: rejectReason.trim(),
+          ...(rejectTarget.proofId ? { proofId: rejectTarget.proofId } : {}),
+        },
       });
-      setRejectId(null);
+      setRejectTarget(null);
       setRejectReason('');
-      setMessage('Booking rejected and slot released immediately.');
+      setMessage('Booking rejected, slot released, and any already-verified payer queued for refund.');
       await load();
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Rejection failed.');
     } finally {
-      setBusyId(null);
+      setBusyKey(null);
     }
   }
 
@@ -125,10 +156,10 @@ export default function OwnerDashboardPage() {
     <CePortalShell
       requiredRole={UserRole.GROUND_OWNER}
       title="Ground Owner Dashboard"
-      subtitle="Verify incoming transfer receipts and monitor daily venue operations"
+      subtitle="Verify incoming transfer receipts, inspect acting club members, and monitor daily venue operations"
       action={
         <Link href="/owner/bookings">
-          <CeButton>Record Walk-In</CeButton>
+          <CeButton>Bookings &amp; Refunds</CeButton>
         </Link>
       }
     >
@@ -144,14 +175,23 @@ export default function OwnerDashboardPage() {
       )}
 
       {stats && (
-        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+        <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-4 mb-6">
           <CeCard className="p-5">
             <div className="flex items-center justify-between text-xs font-bold uppercase text-[var(--ce-ink-muted)]">
-              Pending Receipt Queue
+              Pending Receipts
               <Clock className="h-4 w-4 text-[var(--ce-amber)]" />
             </div>
             <div className="mt-2 font-[family-name:var(--font-sora)] font-bold text-2xl ce-tabular">
               {stats.pendingApprovals}
+            </div>
+          </CeCard>
+          <CeCard className="p-5">
+            <div className="flex items-center justify-between text-xs font-bold uppercase text-[var(--ce-ink-muted)]">
+              Pending Refunds
+              <RotateCcw className="h-4 w-4 text-[#C43B2F]" />
+            </div>
+            <div className="mt-2 font-[family-name:var(--font-sora)] font-bold text-2xl ce-tabular">
+              {stats.pendingRefunds}
             </div>
           </CeCard>
           <CeCard className="p-5">
@@ -165,7 +205,7 @@ export default function OwnerDashboardPage() {
           </CeCard>
           <CeCard className="p-5">
             <div className="flex items-center justify-between text-xs font-bold uppercase text-[var(--ce-ink-muted)]">
-              Monthly Gross Revenue
+              Monthly Gross
               <Wallet className="h-4 w-4 text-[var(--ce-brand-primary)]" />
             </div>
             <div className="mt-2 font-[family-name:var(--font-sora)] font-bold text-2xl ce-tabular text-[var(--ce-brand-primary)]">
@@ -193,7 +233,7 @@ export default function OwnerDashboardPage() {
             href="/owner/bookings"
             className="text-xs font-bold text-[var(--ce-brand-primary)] hover:underline"
           >
-            View All Bookings
+            View All Bookings &amp; Refunds
           </Link>
         </div>
 
@@ -203,7 +243,8 @@ export default function OwnerDashboardPage() {
           </CeCard>
         ) : (
           queue.map((b) => {
-            const proof = b.paymentProofs[0];
+            const advanceProofs = b.paymentProofs.filter((p) => p.paymentStage === 'advance');
+            const isSplit = b.expectedPayersCount > 1 || advanceProofs.length > 1;
             return (
               <CeCard key={b.id} className="p-5">
                 <div className="flex flex-col lg:flex-row justify-between gap-5">
@@ -213,6 +254,12 @@ export default function OwnerDashboardPage() {
                         {b.bookingCode}
                       </span>
                       <CeStatusChip label={b.source.replace('_', ' ').toUpperCase()} tone="blue" />
+                      {isSplit && (
+                        <CeStatusChip
+                          label={`SPLIT MATCH (${b.expectedPayersCount} CLUBS)`}
+                          tone="neutral"
+                        />
+                      )}
                       <CeStatusChip label="Awaiting Verification" tone="amber" />
                     </div>
                     <div className="font-bold text-sm text-[var(--ce-ink)]">
@@ -221,61 +268,122 @@ export default function OwnerDashboardPage() {
                     <div className="text-xs text-[var(--ce-ink-muted)]">
                       Customer: <strong>{b.customer.name}</strong> ({b.customer.phone})
                       {b.customer.clubName ? ` · Club: ${b.customer.clubName}` : ''}
+                      {b.customer.opponentClubName ? ` vs ${b.customer.opponentClubName}` : ''}
                     </div>
-                    <div className="text-xs">
-                      Slot Total: <strong>{formatPkr(b.totalPricePkr)}</strong> · Required Advance:{' '}
-                      <strong>{formatPkr(b.requiredAdvancePkr)}</strong>
-                    </div>
-
-                    {proof && (
-                      <div className="mt-2 rounded-[12px] bg-[var(--ce-bg-alt)] border border-[var(--ce-border)] p-3 text-xs space-y-1">
-                        <div>
-                          <strong>Method:</strong> {proof.paymentMethod.toUpperCase()} ·{' '}
-                          <strong>Claimed:</strong> {formatPkr(proof.claimedAmountPkr)}
-                        </div>
-                        {proof.transactionId && (
-                          <div>
-                            <strong>Transaction ID (TID):</strong>{' '}
-                            <code className="bg-white px-1.5 py-0.5 rounded font-mono font-bold">
-                              {proof.transactionId}
-                            </code>
-                          </div>
-                        )}
-                        {proof.receiptPreviewUrl && (
-                          <a
-                            href={proof.receiptPreviewUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1.5 mt-1 text-[var(--ce-brand-primary)] font-bold hover:underline"
-                          >
-                            <ExternalLink className="h-3.5 w-3.5" />
-                            Inspect Uploaded Payment Receipt
-                          </a>
-                        )}
+                    {b.holdActor && (
+                      <div className="inline-flex items-center gap-1.5 text-xs text-[var(--ce-brand-primary)] bg-[var(--ce-mint)] px-2.5 py-1 rounded-md font-semibold">
+                        <UserCheck className="h-3.5 w-3.5" />
+                        Hold Created By: {b.holdActor.name} ({b.holdActor.role}
+                        {b.holdActor.clubName ? ` · ${b.holdActor.clubName}` : ''})
                       </div>
                     )}
+                    <div className="text-xs">
+                      Slot Total: <strong>{formatPkr(b.totalPricePkr)}</strong> · Required Advance:{' '}
+                      <strong>{formatPkr(b.requiredAdvancePkr)}</strong> · Verified So Far:{' '}
+                      <strong>{formatPkr(b.verifiedPaidPkr)}</strong>
+                    </div>
+
+                    <div className="mt-2 grid sm:grid-cols-2 gap-3">
+                      {advanceProofs.map((proof, idx) => (
+                        <div
+                          key={proof.id}
+                          className="rounded-[12px] bg-[var(--ce-bg-alt)] border border-[var(--ce-border)] p-3 text-xs space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-[var(--ce-ink)]">
+                              {proof.payerClubName || proof.payerRef || `Payment #${idx + 1}`}
+                            </span>
+                            <CeStatusChip
+                              label={proof.verificationStatus.toUpperCase()}
+                              tone={
+                                proof.verificationStatus === ProofVerificationStatus.VERIFIED
+                                  ? 'green'
+                                  : proof.verificationStatus === ProofVerificationStatus.REJECTED
+                                    ? 'red'
+                                    : 'amber'
+                              }
+                            />
+                          </div>
+                          <div>
+                            <strong>Method:</strong> {proof.paymentMethod.toUpperCase()} ·{' '}
+                            <strong>Claimed:</strong> {formatPkr(proof.claimedAmountPkr)}
+                          </div>
+                          {proof.actor && (
+                            <div className="text-[11px] text-[var(--ce-ink-muted)]">
+                              Submitted By: <strong>{proof.actor.name}</strong> ({proof.actor.role}
+                              {proof.actor.clubName ? ` · ${proof.actor.clubName}` : ''})
+                            </div>
+                          )}
+                          {proof.transactionId && (
+                            <div>
+                              <strong>TID:</strong>{' '}
+                              <code className="bg-white px-1.5 py-0.5 rounded font-mono font-bold">
+                                {proof.transactionId}
+                              </code>
+                            </div>
+                          )}
+                          {proof.receiptPreviewUrl && (
+                            <a
+                              href={proof.receiptPreviewUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1.5 text-[var(--ce-brand-primary)] font-bold hover:underline"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                              Inspect Receipt
+                            </a>
+                          )}
+                          {isSplit && proof.verificationStatus === ProofVerificationStatus.PENDING && (
+                            <div className="pt-1.5 flex gap-2">
+                              <CeButton
+                                dense
+                                disabled={busyKey === `${b.id}:${proof.id}`}
+                                onClick={() => void approve(b.id, proof.id)}
+                              >
+                                Verify Share
+                              </CeButton>
+                              <CeButton
+                                dense
+                                variant="danger"
+                                disabled={busyKey === b.id}
+                                onClick={() => {
+                                  setRejectTarget({ bookingId: b.id, proofId: proof.id });
+                                  setRejectReason('');
+                                }}
+                              >
+                                Reject Share
+                              </CeButton>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
                   </div>
 
-                  <div className="flex flex-col gap-2 min-w-[200px] shrink-0">
-                    <CeButton disabled={busyId === b.id} onClick={() => void approve(b.id)}>
+                  <div className="flex flex-col gap-2 min-w-[205px] shrink-0">
+                    <CeButton disabled={busyKey === b.id} onClick={() => void approve(b.id)}>
                       <CheckCircle2 className="h-4 w-4" />
-                      {busyId === b.id ? 'Confirming...' : 'Verify & Approve'}
+                      {busyKey === b.id
+                        ? 'Confirming...'
+                        : isSplit
+                          ? 'Verify All & Confirm'
+                          : 'Verify & Approve'}
                     </CeButton>
                     <CeButton
                       variant="danger"
-                      disabled={busyId === b.id}
+                      disabled={busyKey === b.id}
                       onClick={() => {
-                        setRejectId(b.id);
+                        setRejectTarget({ bookingId: b.id });
                         setRejectReason('');
                       }}
                     >
                       <XCircle className="h-4 w-4" />
-                      Reject & Release Slot
+                      Reject &amp; Release Slot
                     </CeButton>
                   </div>
                 </div>
 
-                {rejectId === b.id && (
+                {rejectTarget?.bookingId === b.id && (
                   <div className="mt-4 pt-4 border-t border-[var(--ce-hairline)] space-y-2.5">
                     <textarea
                       rows={2}
@@ -287,12 +395,12 @@ export default function OwnerDashboardPage() {
                     <div className="flex gap-2">
                       <CeButton
                         variant="danger"
-                        disabled={busyId === b.id || rejectReason.trim().length < 3}
-                        onClick={() => void reject(b.id)}
+                        disabled={busyKey === b.id || rejectReason.trim().length < 3}
+                        onClick={() => void reject()}
                       >
                         Confirm Reject
                       </CeButton>
-                      <CeButton variant="soft" onClick={() => setRejectId(null)}>
+                      <CeButton variant="soft" onClick={() => setRejectTarget(null)}>
                         Cancel
                       </CeButton>
                     </div>

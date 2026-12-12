@@ -1,6 +1,6 @@
 # CricEco Grounds - Partner Sync Integration Guide (Flutter / Supabase Team)
 
-This guide enables the **CricEco Flutter Mobile App** (or any authorized partner) to discover verified cricket grounds, check live calendar & slot availability, hold slots atomically for 30 minutes, submit payment proofs (or partner-verified refs), and receive real-time **HMAC-SHA256 webhooks** when Ground Owners approve or reject bookings — with zero shared databases.
+This guide enables the **CricEco Flutter Mobile App** (or any authorized partner) to discover verified cricket grounds, check live calendar & slot availability, hold slots atomically for 30 minutes (single-payer or 2-club split), submit payment proofs with actor identity, track per-club manual refunds, and receive real-time **HMAC-SHA256 webhooks** — with zero shared databases.
 
 ---
 
@@ -8,96 +8,107 @@ This guide enables the **CricEco Flutter Mobile App** (or any authorized partner
 
 | Environment | API Base URL | OpenAPI / Swagger UI | OpenAPI JSON |
 | :--- | :--- | :--- | :--- |
+| **Live (AWS HTTPS)** | `https://d10ucv6zqh2nlj.cloudfront.net/api/v1` | `https://d10ucv6zqh2nlj.cloudfront.net/api/docs` | `https://d10ucv6zqh2nlj.cloudfront.net/api/docs-json` |
 | **Local Dev** | `http://localhost:4000/api/v1` | `http://localhost:4000/api/docs` | `docs/openapi.json` |
-| **AWS App Runner** | `https://<apprunner-domain>/api/v1` | `https://<apprunner-domain>/api/docs` | `https://<apprunner-domain>/api/docs-json` |
 
 Import [criceco-grounds.postman_collection.json](./criceco-grounds.postman_collection.json) into Postman for instant end-to-end testing.
 
 ---
 
-## 2. Obtaining Partner Credentials
+## 2. Authentication, Idempotency & Rate Limits
 
-1. A CricEco Admin signs into the Admin Console (`/admin/api-clients`).
-2. Clicks **Register New Partner Client** with:
-   - `clientId`: `criceco-mobile-app`
-   - `webhookUrl`: your Supabase Edge Function or backend endpoint (e.g. `https://<project>.supabase.co/functions/v1/criceco-ground-webhook`)
-3. Save the one-time generated credentials in your backend secrets (never ship `X-API-Key` in a public client APK without proxying through a Supabase Edge Function):
-   - `X-Client-Id`: `criceco-mobile-app`
-   - `X-API-Key`: `ce_live_...`
-   - `WEBHOOK_SECRET`: `whsec_...`
+- **Partner Headers (required on `/integration/bookings/*`):**
+  - `X-Client-Id`: `criceco-mobile-app`
+  - `X-API-Key`: `ce_live_...` (store only in Supabase Edge Function secrets; never in Flutter client code)
+- **Idempotency (`Idempotency-Key` header, optional, up to 128 chars):**
+  - Supported on `POST /integration/bookings/hold`, `POST /integration/bookings/{id}/submit-payment`, and `POST /integration/bookings/{id}/cancel`.
+  - Retrying with the same key and identical payload replays the exact original response (24h TTL). Reusing a key with a different payload returns `409 IDEMPOTENCY_CONFLICT`.
+- **Credential Rotation:** Admins can rotate `X-API-Key` and `Signing Secret` in-place (`/admin/api-clients/{id}/rotate`) with a 24-hour grace window on the previous API key without losing access to existing bookings.
+- **Rate Limits:** All endpoints emit `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset`. Exceeding limits returns `429 RATE_LIMITED` with `Retry-After`.
+- **Security Isolation:** Unauthenticated `/public/bookings/*` routes reject any partner-created (`source = criceco_app`) booking with `403 FORBIDDEN`.
 
 ---
 
-## 3. End-to-End Booking Sync Flow
+## 3. End-to-End Booking Sync Flow (Single & Two-Club 50/50 Split)
 
 ### Step A — Discover Active Grounds & Live Calendar (Public, No Auth Required)
-1. **Search Cities (436 Pakistan Cities):** `GET /public/cities?q=lahore`
-2. **Browse Active Grounds:** `GET /public/grounds?cityId=225&pitchType=turf`
+1. **Search Cities (436 Pakistan Cities, includes `geonamesId`):** `GET /public/cities?q=lahore`
+2. **Browse Active Grounds:** `GET /public/grounds?cityId=225&pitchType=turf` (`cityId` must be a positive integer)
 3. **Ground Details (Gallery, 3-Tile Specs, Amenities, Payment Policy):** `GET /public/grounds/{groundId}`
 4. **Month Calendar Fill States (`available` / `partial` / `full`):** `GET /public/grounds/{groundId}/availability?month=2026-12`
 5. **Live Day Slots & Dynamic Prices (PKT UTC+5):** `GET /public/grounds/{groundId}/slots?date=2026-12-12`
 
 ### Step B — Atomically Hold a Slot for 30 Minutes (`POST /integration/bookings/hold`)
-Headers:
-```http
-Content-Type: application/json
-X-Client-Id: criceco-mobile-app
-X-API-Key: ce_live_...
-```
-Body:
+Supports both **single-payer** (default) and **two-club split** (`expectedPayersCount: 2` + `paymentShares`, including odd-rupee 50/50 splits) plus `actor` identity:
 ```json
 {
   "groundId": "uuid-of-ground",
   "slotDate": "2026-12-12",
   "startTime": "18:30",
   "endTime": "21:30",
-  "externalRefId": "match_98412",
+  "externalRefId": "match_98412:1",
+  "expectedPayersCount": 2,
+  "paymentShares": [
+    { "payerRef": "club_challenger", "clubName": "Model Town CC", "expectedAdvancePkr": 2001 },
+    { "payerRef": "club_opponent", "clubName": "Gulberg XI", "expectedAdvancePkr": 2000 }
+  ],
+  "actor": { "name": "Hamza Khan", "role": "club_owner", "clubName": "Model Town CC" },
   "customer": {
     "name": "Hamza Khan",
     "phone": "0300-1234567",
-    "email": "hamza@club.pk",
     "clubName": "Model Town CC",
     "opponentClubName": "Gulberg XI"
   }
 }
 ```
 Response (`201 Created`):
-- Returns `bookingId`, `bookingCode` (`CEG-XXXXXX`), `holdExpiresAt` (+30 min), authoritative server-side `pricing` (`totalPricePkr`, `requiredAdvancePkr`, `balanceDueAtGroundPkr`), and `ownerPaymentAccounts` (`JazzCash`, `EasyPaisa`, `Raast`, `Bank IBAN`) to display directly inside the Flutter payment screen.
-- If another user/channel already holds or booked that slot, PostgreSQL's `btree_gist` exclusion lock immediately returns **`409 Conflict`** (`code: "SLOT_CONFLICT"`).
+- Returns `bookingId`, `bookingCode` (`CEG-XXXXXX`), `holdExpiresAt` (+30 min), `createdAt`, `expectedPayersCount`, `paymentShares`, `holdActor`, authoritative server-side `pricing` (`totalPricePkr`, `requiredAdvancePkr`, `balanceDueAtGroundPkr`), and `ownerPaymentAccounts`.
 
-### Step C — Upload Payment Receipt to Private S3 (Optional for `pay_at_ground` or `partner_verified`)
-1. `POST /integration/bookings/{bookingId}/receipt-presign` with `{ "contentType": "image/jpeg" }` -> returns `{ s3Key, uploadUrl }`.
-2. Upload image bytes directly via HTTP `PUT` to `uploadUrl` with header `Content-Type: image/jpeg`.
+### Step C — Upload Payment Receipt to Private S3
+1. `POST /integration/bookings/{bookingId}/receipt-presign` with `{ "contentType": "image/jpeg" }` -> returns `{ s3Key, uploadUrl, expiresInSeconds: 300 }`.
+2. Upload bytes directly via HTTP `PUT` to `uploadUrl` with matching `Content-Type` header (`content-type` is bound in the S3 signature).
 
 ### Step D — Submit Payment Proof (`POST /integration/bookings/{bookingId}/submit-payment`)
+On a 2-club split booking, call this once per club with each club's `payerRef`, `payerClubName`, `receiptS3Key`, `transactionId`, `claimedAmountPkr`, and `actor`:
 ```json
 {
   "paymentMethod": "jazzcash",
   "transactionId": "JC-20261212-88412",
   "receiptS3Key": "receipts/<bookingId>/<uuid>.jpg",
-  "claimedAmountPkr": 5850
+  "claimedAmountPkr": 2001,
+  "payerRef": "club_challenger",
+  "payerClubName": "Model Town CC",
+  "actor": { "name": "Ali Raza", "role": "manager", "clubName": "Model Town CC" }
 }
 ```
-- Transitions booking to `pending_owner_approval`.
-- **Anti-fraud:** Reusing an existing Transaction ID returns **`409 Conflict`** (`code: "DUPLICATE_TRANSACTION_ID"`).
-- **Hold timeout:** Submitting after 30 minutes returns **`422 Unprocessable Entity`** (`code: "HOLD_EXPIRED"`).
+- After Club 1 submits on a 2-club split: booking remains `held` (preserving the 30-min window for Club 2) and emits `booking.payment_submitted` with `allPayersSubmitted: false`.
+- Once Club 2 submits: booking transitions to `pending_owner_approval`, sets `approvalDeadline` (+6 hours), clears `holdExpiresAt`, and emits `booking.payment_submitted` with `allPayersSubmitted: true`.
+- If the 30-min hold expires after only Club 1 paid: Club 1's proof is voided (unlocking their TID) and a `pending` refund record is automatically created in `refunds[]`!
 
-### Step E — Poll Status or Receive Real-Time Webhooks
-- **Poll by Booking ID:** `GET /integration/bookings/{bookingId}`
-- **Poll by CricEco Match ID:** `GET /integration/bookings/by-external-ref/{externalRefId}`
-- **Cancel Booking:** `POST /integration/bookings/{bookingId}/cancel` with `{ "reason": "Match rescheduled" }`
+### Step E — Poll Status, Refunds & Cancel
+- **Poll by Booking ID:** `GET /integration/bookings/{bookingId}` — returns `status`, `paymentStatus`, `approvalDeadline`, `createdAt`, `holdActor`, `cancelledBy` (`partner | owner | admin`), `cancelledByActor`, `cancelledAt`, `latestProof`, full `payments[]`, and full `refunds[]`.
+- **Poll by CricEco Match Ref:** `GET /integration/bookings/by-external-ref/{externalRefId}` — deterministically prefers an active booking first, then newest `createdAt`.
+- **Cancel Booking:** `POST /integration/bookings/{bookingId}/cancel` with `{ "reason": "Match rescheduled", "actor": { "name": "Hamza Khan", "role": "club_owner", "clubName": "Model Town CC" } }` — releases slot, voids pending proofs (freeing TIDs) & commission, queues `pending` refunds for paid clubs, and emits `booking.cancelled` with `cancelledBy: "partner"`.
 
 ---
 
-## 4. Verifying HMAC-SHA256 Webhooks (Supabase Edge Function / Deno / Node)
+## 4. Verifying HMAC-SHA256 Webhooks (9 Event Types)
 
-Every outbound webhook (`booking.payment_submitted`, `booking.confirmed`, `booking.rejected`, `booking.expired`, `booking.cancelled`) includes:
-- `X-CricEco-Event`: event type
-- `X-CricEco-Delivery-Id`: unique outbox delivery UUID (use for idempotency)
-- `X-CricEco-Timestamp`: Unix epoch seconds
+Every outbound webhook is always signed with `X-CricEco-Signature` (unsigned deliveries are never sent) and includes:
+- `X-CricEco-Event`: one of:
+  1. `booking.payment_submitted` (per-club submission, includes `payerRef`, `actor`, `allPayersSubmitted`)
+  2. `booking.payment_verified` (per-club owner verification, includes `proofId`, `payerRef`, `allPayersVerified`)
+  3. `booking.confirmed` (all advance payments verified & booking confirmed)
+  4. `booking.rejected` (owner rejection or 6-hour approval timeout; includes `rejectedProofId`, `rejectedPayerRef`, `refundsCreatedCount`)
+  5. `booking.expired` (30-min hold expiry, both scheduled job & late-submit paths)
+  6. `booking.cancelled` (includes `cancelledBy: "partner" | "owner" | "admin"`, `cancelledByActor`, `cancelledAt`, `cancellationReason`, `refundsCreatedCount`)
+  7. `booking.balance_collected` (per-club or full match-day balance recorded by owner)
+  8. `booking.completed` (balance reached 0 PKR & booking completed)
+  9. `booking.refund_updated` (owner updated manual refund status `pending | initiated | completed | disputed` + `refundTransactionId`)
+- `X-CricEco-Delivery-Id`: unique outbox delivery UUID (same across retries; use for idempotency)
+- `X-CricEco-Timestamp`: Unix epoch seconds (fresh on each retry; enforce ±300s replay window)
 - `X-CricEco-Signature`: `sha256=<hex-hmac>` computed over `${timestamp}.${rawBody}`
 
-### TypeScript / Supabase Edge Function Verification Example
 ```ts
 import crypto from 'node:crypto';
 
@@ -121,37 +132,19 @@ export function verifyCricEcoWebhook(
 }
 ```
 
-### Dart (Flutter Gateway) Example
-```dart
-class CricEcoGroundsGateway {
-  final String baseUrl;
-  final String clientId;
-  final String apiKey;
-
-  CricEcoGroundsGateway({
-    required this.baseUrl,
-    required this.clientId,
-    required this.apiKey,
-  });
-
-  Map<String, String> get _partnerHeaders => {
-        'Content-Type': 'application/json',
-        'X-Client-Id': clientId,
-        'X-API-Key': apiKey,
-      };
-}
-```
-
 ---
 
 ## 5. Error Code Contract
 
 | HTTP | `code` | Meaning | Recommended App Handling |
 | :--- | :--- | :--- | :--- |
-| `400` | `VALIDATION_ERROR` | Invalid payload or business rule | Show `message` inline to user |
-| `401` | `UNAUTHORIZED` | Missing/invalid API key or JWT | Check credentials / refresh token |
-| `403` | `FORBIDDEN` | Resource owned by another client/owner | Block action |
+| `400` | `VALIDATION_ERROR` | Invalid payload, UUID, or business rule | Show `error.message` inline |
+| `401` | `UNAUTHORIZED` | Missing/invalid API key or JWT | Verify Edge Function secrets |
+| `403` | `FORBIDDEN` | Resource owned by another client or wrong route | Block action |
 | `404` | `NOT_FOUND` | Ground or booking not found | Refresh list |
 | `409` | `SLOT_CONFLICT` | Slot already held/booked (`btree_gist`) | Refresh day slots & prompt alternate slot |
-| `409` | `DUPLICATE_TRANSACTION_ID` | TID already submitted on another booking | Ask captain to check receipt TID |
+| `409` | `DUPLICATE_TRANSACTION_ID` | TID already active/verified on another booking | Ask captain to check receipt TID |
+| `409` | `IDEMPOTENCY_CONFLICT` | `Idempotency-Key` reused with a different body | Generate a fresh key for new payloads |
 | `422` | `HOLD_EXPIRED` | 30-min hold window elapsed | Restart slot hold |
+| `422` | `INVALID_STATE_TRANSITION` | Transition not valid from current status | Refresh via `GET /integration/bookings/{id}` |
+| `429` | `RATE_LIMITED` | Too many requests | Respect `Retry-After` header |
