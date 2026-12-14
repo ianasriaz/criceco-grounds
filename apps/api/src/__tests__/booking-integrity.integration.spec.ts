@@ -21,7 +21,9 @@ import {
   DuplicateTransactionIdError,
   ForbiddenDomainError,
   SlotConflictError,
+  ValidationDomainError,
 } from '../domain/errors/domain.error';
+import { IdempotencyService } from '../infrastructure/persistence/idempotency.service';
 import { PrismaService } from '../infrastructure/persistence/prisma.service';
 import { LocalStorageAdapter } from '../infrastructure/storage/local-storage.adapter';
 
@@ -46,6 +48,7 @@ const runLive = Boolean(process.env.RUN_LIVE_DB_TESTS && process.env.DATABASE_UR
 
 describe.skipIf(!runLive)('Live PostgreSQL 17 Concurrency & Anti-Fraud Integrity', () => {
   const prisma = new PrismaService();
+  const idempotency = new IdempotencyService(prisma);
   const storage = new LocalStorageAdapter();
   const ownerGrounds = new OwnerGroundsUseCase(prisma, storage);
   const bookings = new BookingsUseCase(prisma, storage);
@@ -154,6 +157,9 @@ describe.skipIf(!runLive)('Live PostgreSQL 17 Concurrency & Anti-Fraud Integrity
       });
     }
     if (partnerClientId) {
+      await prisma.idempotencyKey.deleteMany({
+        where: { scope: { startsWith: `itest:${partnerClientId}` } },
+      });
       await prisma.outboxEvent.deleteMany({ where: { apiClientId: partnerClientId } });
       await prisma.apiClient.delete({ where: { id: partnerClientId } }).catch(() => {});
     }
@@ -391,5 +397,123 @@ describe.skipIf(!runLive)('Live PostgreSQL 17 Concurrency & Anti-Fraud Integrity
     });
     expect(afterRefund.paymentStatus).toBe(PaymentStatus.REFUNDED);
     expect(afterRefund.refunds.every((r) => r.status === RefundStatus.COMPLETED)).toBe(true);
+  }, 90_000);
+
+  it('enforces atomic concurrent idempotency (F-01), 60-day horizon (F-05), and exact per-club balance shares (F-06)', async () => {
+    // 1. F-01: Two simultaneous requests with the same Idempotency-Key execute callback exactly ONCE
+    let executions = 0;
+    const idemKey = `conc-${testSuffix}`;
+    const [r1, r2] = await Promise.all([
+      idempotency.execute({
+        scope: `itest:${partnerClientId}:hold`,
+        idempotencyKey: idemKey,
+        payload: { test: 1 },
+        run: async () => {
+          executions += 1;
+          await new Promise((res) => setTimeout(res, 250));
+          return { token: `once-${executions}` };
+        },
+      }),
+      idempotency.execute({
+        scope: `itest:${partnerClientId}:hold`,
+        idempotencyKey: idemKey,
+        payload: { test: 1 },
+        run: async () => {
+          executions += 1;
+          await new Promise((res) => setTimeout(res, 250));
+          return { token: `once-${executions}` };
+        },
+      }),
+    ]);
+    expect(executions).toBe(1);
+    expect(r1).toEqual({ token: 'once-1' });
+    expect(r2).toEqual({ token: 'once-1' });
+
+    // 2. F-05: Partner hold more than 60 days ahead must be rejected
+    await expect(
+      bookings.holdSlot(
+        {
+          groundId,
+          slotDate: '2027-06-05',
+          startTime: '06:00',
+          endTime: '09:00',
+          customer: { name: 'Far Future', phone: '0300-1122334' },
+        },
+        BookingSource.CRICECO_APP,
+        partnerClientId,
+      ),
+    ).rejects.toThrow(ValidationDomainError);
+
+    // 3. F-06: Exact immutable per-club balance shares locked & validated at collection time
+    const balanceTestDate = '2027-01-23'; // Saturday within 60 days
+    const splitHold = await bookings.holdSlot(
+      {
+        groundId,
+        slotDate: balanceTestDate,
+        startTime: '06:00',
+        endTime: '09:00', // 15,000 PKR total, 4,500 advance -> 10,500 balance -> 5,250 each
+        expectedPayersCount: 2,
+        paymentShares: [
+          { payerRef: 'club_x', clubName: 'Club X', expectedAdvancePkr: 2250 },
+          { payerRef: 'club_y', clubName: 'Club Y', expectedAdvancePkr: 2250 },
+        ],
+        customer: { name: 'Balance Test', phone: '0300-2233445' },
+      },
+      BookingSource.CRICECO_APP,
+      partnerClientId,
+    );
+    createdBookingIds.push(splitHold.bookingId);
+    expect(splitHold.paymentShares?.[0].expectedBalancePkr).toBe(5250);
+    expect(splitHold.paymentShares?.[1].expectedBalancePkr).toBe(5250);
+
+    await bookings.submitPaymentProof(
+      splitHold.bookingId,
+      {
+        paymentMethod: PaymentMethod.PARTNER_VERIFIED,
+        transactionId: `PV-X-${testSuffix}`,
+        claimedAmountPkr: 2250,
+        payerRef: 'club_x',
+      },
+      partnerClientId,
+    );
+    await bookings.submitPaymentProof(
+      splitHold.bookingId,
+      {
+        paymentMethod: PaymentMethod.PARTNER_VERIFIED,
+        transactionId: `PV-Y-${testSuffix}`,
+        claimedAmountPkr: 2250,
+        payerRef: 'club_y',
+      },
+      partnerClientId,
+    );
+
+    const ownerPrincipal = {
+      sub: ownerSub,
+      email: `itest-${testSuffix}@criceco.test`,
+      role: UserRole.GROUND_OWNER,
+    };
+    await ownerBookings.approveBooking(ownerPrincipal, splitHold.bookingId, {});
+
+    // Mismatched balance amount for club_x must be rejected server-side
+    await expect(
+      ownerBookings.collectBalance(ownerPrincipal, splitHold.bookingId, {
+        payerRef: 'club_x',
+        amountPkr: 4000,
+      }),
+    ).rejects.toThrow(ValidationDomainError);
+
+    // Exact agreed share succeeds
+    const c1 = await ownerBookings.collectBalance(ownerPrincipal, splitHold.bookingId, {
+      payerRef: 'club_x',
+      amountPkr: 5250,
+    });
+    expect(c1.balanceDuePkr).toBe(5250);
+    expect(c1.status).toBe(BookingStatus.CONFIRMED);
+
+    const c2 = await ownerBookings.collectBalance(ownerPrincipal, splitHold.bookingId, {
+      payerRef: 'club_y',
+    });
+    expect(c2.balanceDuePkr).toBe(0);
+    expect(c2.status).toBe(BookingStatus.COMPLETED);
   }, 90_000);
 });

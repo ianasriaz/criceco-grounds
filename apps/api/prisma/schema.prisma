@@ -279,6 +279,7 @@ model IdempotencyKey {
   scope          String
   idempotencyKey String   @map("idempotency_key")
   requestHash    String   @map("request_hash")
+  status         String   @default("completed")
   statusCode     Int      @map("status_code")
   responseJson   Json     @map("response_json")
   createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz

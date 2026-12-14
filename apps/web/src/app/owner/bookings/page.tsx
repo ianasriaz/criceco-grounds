@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { Banknote, Ban, Plus, RotateCcw } from 'lucide-react';
+import { Banknote, Ban, ExternalLink, Plus, RotateCcw, UserCheck } from 'lucide-react';
 import { BookingStatus, formatPkr, RefundStatus, UserRole } from '@criceco/shared';
 import { apiFetch, ApiClientError } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
@@ -19,6 +19,26 @@ interface ActorInfo {
   clubName?: string;
 }
 
+interface PaymentShareItem {
+  payerRef: string;
+  clubName: string;
+  expectedAdvancePkr: number;
+  expectedBalancePkr?: number;
+}
+
+interface PaymentProofItem {
+  id: string;
+  payerRef: string | null;
+  payerClubName: string | null;
+  paymentStage: string;
+  paymentMethod: string;
+  transactionId: string | null;
+  claimedAmountPkr: number;
+  verificationStatus: string;
+  actor: ActorInfo | null;
+  receiptPreviewUrl: string | null;
+}
+
 interface BookingRow {
   id: string;
   bookingCode: string;
@@ -30,12 +50,14 @@ interface BookingRow {
   verifiedPaidPkr: number;
   balanceDuePkr: number;
   expectedPayersCount: number;
+  paymentShares: PaymentShareItem[] | null;
   cancelledBy: string | null;
   cancellationReason: string | null;
   holdActor: ActorInfo | null;
   cancelledByActor: ActorInfo | null;
   customer: { name: string; phone: string; clubName?: string; opponentClubName?: string };
   ground: { id: string; name: string };
+  paymentProofs: PaymentProofItem[];
 }
 
 interface RefundRow {
@@ -143,7 +165,7 @@ export default function OwnerBookingsPage() {
     }
   }
 
-  async function collectBalance(id: string, partial?: { amountPkr: number; payerRef?: string }) {
+  async function collectBalance(id: string, partial?: { payerRef: string; amountPkr?: number }) {
     if (!token) return;
     setBusy(true);
     setError(null);
@@ -156,8 +178,8 @@ export default function OwnerBookingsPage() {
           token,
           body: partial
             ? {
-                amountPkr: partial.amountPkr,
-                ...(partial.payerRef?.trim() ? { payerRef: partial.payerRef.trim() } : {}),
+                payerRef: partial.payerRef.trim(),
+                ...(partial.amountPkr !== undefined ? { amountPkr: partial.amountPkr } : {}),
               }
             : {},
         },
@@ -510,38 +532,134 @@ export default function OwnerBookingsPage() {
                     </div>
                   </div>
 
+                  {b.paymentProofs && b.paymentProofs.length > 0 && (
+                    <div className="pt-2.5 border-t border-[var(--ce-hairline)] grid sm:grid-cols-2 gap-2.5">
+                      {b.paymentProofs.map((proof, idx) => (
+                        <div
+                          key={proof.id}
+                          className="rounded-[10px] bg-[var(--ce-bg-alt)] border border-[var(--ce-border)] p-2.5 text-xs space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-[var(--ce-ink)]">
+                              {proof.payerClubName || proof.payerRef || `Payment #${idx + 1}`}{' '}
+                              <span className="font-normal text-[var(--ce-ink-muted)]">
+                                ({proof.paymentStage})
+                              </span>
+                            </span>
+                            <CeStatusChip
+                              label={proof.verificationStatus.toUpperCase()}
+                              tone={
+                                proof.verificationStatus === 'verified'
+                                  ? 'green'
+                                  : proof.verificationStatus === 'rejected'
+                                    ? 'red'
+                                    : 'amber'
+                              }
+                            />
+                          </div>
+                          <div>
+                            {proof.paymentMethod.toUpperCase()} ·{' '}
+                            <strong>{formatPkr(proof.claimedAmountPkr)}</strong>
+                            {proof.transactionId ? ` · TID: ${proof.transactionId}` : ''}
+                          </div>
+                          {proof.actor && (
+                            <div className="inline-flex items-center gap-1 text-[11px] text-[var(--ce-brand-primary)] font-semibold">
+                              <UserCheck className="h-3 w-3" />
+                              Actor: {proof.actor.name} ({proof.actor.role}
+                              {proof.actor.clubName ? ` · ${proof.actor.clubName}` : ''})
+                            </div>
+                          )}
+                          {proof.receiptPreviewUrl && (
+                            <div>
+                              <a
+                                href={proof.receiptPreviewUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 text-[11px] font-bold text-[var(--ce-brand-primary)] hover:underline"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                                Inspect Receipt
+                              </a>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   {balanceTargetId === b.id && (
-                    <div className="pt-3 border-t border-[var(--ce-hairline)] flex flex-wrap items-center gap-2">
-                      <input
-                        type="text"
-                        value={balancePayerRef}
-                        onChange={(e) => setBalancePayerRef(e.target.value)}
-                        placeholder="Club / Payer Ref (e.g. challenger)"
-                        className="rounded-[10px] border border-[var(--ce-input-border)] px-3 py-1.5 text-xs"
-                      />
-                      <input
-                        type="number"
-                        min={1}
-                        max={b.balanceDuePkr}
-                        value={balanceAmount}
-                        onChange={(e) => setBalanceAmount(Number(e.target.value))}
-                        className="w-32 rounded-[10px] border border-[var(--ce-input-border)] px-3 py-1.5 text-xs"
-                      />
-                      <CeButton
-                        dense
-                        disabled={busy || balanceAmount <= 0}
-                        onClick={() =>
-                          void collectBalance(b.id, {
-                            amountPkr: balanceAmount,
-                            payerRef: balancePayerRef,
-                          })
-                        }
-                      >
-                        Record Share
-                      </CeButton>
-                      <CeButton dense variant="soft" onClick={() => setBalanceTargetId(null)}>
-                        Close
-                      </CeButton>
+                    <div className="pt-3 border-t border-[var(--ce-hairline)] space-y-2">
+                      {b.paymentShares && b.paymentShares.length > 0 ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-semibold text-[var(--ce-ink-muted)]">
+                            Collect exact agreed club balance share:
+                          </span>
+                          {b.paymentShares.map((share) => {
+                            const collected = b.paymentProofs
+                              .filter(
+                                (p) =>
+                                  p.paymentStage === 'balance' &&
+                                  p.verificationStatus === 'verified' &&
+                                  p.payerRef?.toLowerCase() === share.payerRef.toLowerCase(),
+                              )
+                              .reduce((s, p) => s + p.claimedAmountPkr, 0);
+                            const remaining = Math.max(0, (share.expectedBalancePkr ?? 0) - collected);
+                            return (
+                              <CeButton
+                                key={share.payerRef}
+                                dense
+                                disabled={busy || remaining === 0}
+                                onClick={() =>
+                                  void collectBalance(b.id, {
+                                    payerRef: share.payerRef,
+                                    amountPkr: remaining,
+                                  })
+                                }
+                              >
+                                {remaining === 0
+                                  ? `${share.clubName} (Paid)`
+                                  : `Collect ${share.clubName} (${formatPkr(remaining)})`}
+                              </CeButton>
+                            );
+                          })}
+                          <CeButton dense variant="soft" onClick={() => setBalanceTargetId(null)}>
+                            Close
+                          </CeButton>
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="text"
+                            value={balancePayerRef}
+                            onChange={(e) => setBalancePayerRef(e.target.value)}
+                            placeholder="Club / Payer Ref (e.g. challenger)"
+                            className="rounded-[10px] border border-[var(--ce-input-border)] px-3 py-1.5 text-xs"
+                          />
+                          <input
+                            type="number"
+                            min={1}
+                            max={b.balanceDuePkr}
+                            value={balanceAmount}
+                            onChange={(e) => setBalanceAmount(Number(e.target.value))}
+                            className="w-32 rounded-[10px] border border-[var(--ce-input-border)] px-3 py-1.5 text-xs"
+                          />
+                          <CeButton
+                            dense
+                            disabled={busy || balanceAmount <= 0 || !balancePayerRef.trim()}
+                            onClick={() =>
+                              void collectBalance(b.id, {
+                                amountPkr: balanceAmount,
+                                payerRef: balancePayerRef,
+                              })
+                            }
+                          >
+                            Record Share
+                          </CeButton>
+                          <CeButton dense variant="soft" onClick={() => setBalanceTargetId(null)}>
+                            Close
+                          </CeButton>
+                        </div>
+                      )}
                     </div>
                   )}
 

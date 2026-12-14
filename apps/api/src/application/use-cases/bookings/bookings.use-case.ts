@@ -33,6 +33,10 @@ import {
   ValidationDomainError,
 } from '../../../domain/errors/domain.error';
 import { assertBookingTransition } from '../../../domain/policies/booking-state.policy';
+import {
+  calculateCancellationQuote,
+  splitPkrWithChallengerOddRupee,
+} from '../../../domain/policies/cancellation-fee.policy';
 import { PaymentStrategyRegistry } from '../../../domain/policies/payment-strategies.policy';
 import {
   computeDaySlots,
@@ -45,6 +49,8 @@ import { PORT_TOKENS } from '../../ports/tokens';
 
 const HOLD_DURATION_MS = 30 * 60 * 1000; // 30 minutes
 const OWNER_APPROVAL_WINDOW_MS = 6 * 60 * 60 * 1000; // 6 hours
+const PARTNER_MIN_SAME_DAY_LEAD_MS = 5 * 60 * 60 * 1000; // 5 hours (Audit F-05)
+const PARTNER_MAX_HORIZON_DAYS = 60; // 60 days ahead (Audit F-05)
 
 function extractPgErrorCode(err: unknown): { code: string | null; constraint?: string } {
   if (err && typeof err === 'object') {
@@ -166,6 +172,29 @@ export class BookingsUseCase {
 
     const slotStartUtc = pktDateTimeToUtc(input.slotDate, input.startTime);
     const slotEndUtc = pktDateTimeToUtc(input.slotDate, input.endTime);
+
+    // Audit F-05: Enforce finalized CricEco booking window rules on partner holds
+    if (source === BookingSource.CRICECO_APP) {
+      const pktTodayYmd = new Date(now.getTime() + 5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      const pktTodayDate = new Date(`${pktTodayYmd}T00:00:00.000Z`);
+      const daysAhead = Math.round(
+        (slotDate.getTime() - pktTodayDate.getTime()) / (24 * 60 * 60 * 1000),
+      );
+      if (daysAhead > PARTNER_MAX_HORIZON_DAYS) {
+        throw new ValidationDomainError(
+          `Bookings cannot be created more than ${PARTNER_MAX_HORIZON_DAYS} days in advance.`,
+        );
+      }
+      if (
+        input.slotDate === pktTodayYmd &&
+        slotStartUtc.getTime() - now.getTime() < PARTNER_MIN_SAME_DAY_LEAD_MS
+      ) {
+        throw new ValidationDomainError(
+          'Same-day bookings require at least 5 hours lead time before match start.',
+        );
+      }
+    }
+
     const totalPricePkr = targetSlot.pricePkr;
     const requiredAdvancePkr = calculateRequiredAdvancePkr(
       totalPricePkr,
@@ -173,7 +202,8 @@ export class BookingsUseCase {
       ground.advancePercent,
     );
 
-    // Validate multi-payer split configuration (optional; defaults to single-payer = 1)
+    // Validate & lock immutable multi-payer split shares (advance + exact balance shares — Audit F-06)
+    let normalizedShares: BookingPaymentShare[] | null = null;
     const shares = input.paymentShares ?? null;
     const expectedPayersCount = shares ? shares.length : (input.expectedPayersCount ?? 1);
     if (shares) {
@@ -201,6 +231,41 @@ export class BookingsUseCase {
           `Sum of paymentShares.expectedAdvancePkr (PKR ${sumShareAdvance}) is less than requiredAdvancePkr (PKR ${requiredAdvancePkr}).`,
         );
       }
+      if (sumShareAdvance > totalPricePkr) {
+        throw new ValidationDomainError(
+          `Sum of paymentShares.expectedAdvancePkr (PKR ${sumShareAdvance}) cannot exceed slot totalPricePkr (PKR ${totalPricePkr}).`,
+        );
+      }
+
+      const expectedTotalBalance = Math.max(0, totalPricePkr - sumShareAdvance);
+      const anyBalanceProvided = shares.some((s) => s.expectedBalancePkr !== undefined);
+      if (anyBalanceProvided) {
+        if (shares.some((s) => s.expectedBalancePkr === undefined)) {
+          throw new ValidationDomainError(
+            'When providing expectedBalancePkr, specify it on every entry in paymentShares.',
+          );
+        }
+        const sumShareBalance = shares.reduce((s, x) => s + (x.expectedBalancePkr ?? 0), 0);
+        if (sumShareBalance !== expectedTotalBalance) {
+          throw new ValidationDomainError(
+            `Sum of paymentShares.expectedBalancePkr (PKR ${sumShareBalance}) must equal remaining balance (PKR ${expectedTotalBalance}).`,
+          );
+        }
+        normalizedShares = shares.map((s) => ({
+          payerRef: s.payerRef.trim(),
+          clubName: s.clubName.trim(),
+          expectedAdvancePkr: s.expectedAdvancePkr,
+          expectedBalancePkr: s.expectedBalancePkr!,
+        }));
+      } else {
+        const splitBalances = splitPkrWithChallengerOddRupee(expectedTotalBalance, shares.length);
+        normalizedShares = shares.map((s, idx) => ({
+          payerRef: s.payerRef.trim(),
+          clubName: s.clubName.trim(),
+          expectedAdvancePkr: s.expectedAdvancePkr,
+          expectedBalancePkr: splitBalances[idx],
+        }));
+      }
     }
 
     const holdExpiresAt = new Date(now.getTime() + HOLD_DURATION_MS);
@@ -224,7 +289,9 @@ export class BookingsUseCase {
           paymentStatus: PaymentStatus.UNPAID,
           customerSnapshot: input.customer as unknown as Prisma.InputJsonValue,
           expectedPayersCount,
-          paymentSharesJson: shares ? (shares as unknown as Prisma.InputJsonValue) : Prisma.JsonNull,
+          paymentSharesJson: normalizedShares
+            ? (normalizedShares as unknown as Prisma.InputJsonValue)
+            : Prisma.JsonNull,
           holdActorJson: input.actor ? (input.actor as unknown as Prisma.InputJsonValue) : Prisma.JsonNull,
           holdExpiresAt,
         },
@@ -241,7 +308,7 @@ export class BookingsUseCase {
         source: booking.source,
         externalRefId: booking.externalRefId,
         expectedPayersCount: booking.expectedPayersCount,
-        paymentShares: shares,
+        paymentShares: normalizedShares,
         holdActor: input.actor ?? null,
         ground: {
           id: ground.id,
@@ -832,6 +899,57 @@ export class BookingsUseCase {
     };
   }
 
+  async getPartnerCancelQuote(apiClientId: string, bookingId: string) {
+    const booking = await this.prisma.booking.findFirst({
+      where: { id: bookingId, apiClientId },
+      include: {
+        paymentProofs: {
+          where: {
+            verificationStatus: {
+              in: [ProofVerificationStatus.PENDING, ProofVerificationStatus.VERIFIED],
+            },
+          },
+          orderBy: { createdAt: 'asc' },
+        },
+      },
+    });
+    if (!booking) throw new EntityNotFoundError('Partner booking not found.');
+
+    assertBookingTransition(booking.status as BookingStatus, BookingStatus.CANCELLED);
+
+    const shares = Array.isArray(booking.paymentSharesJson)
+      ? (booking.paymentSharesJson as unknown as BookingPaymentShare[])
+      : null;
+
+    const paidProofs = booking.paymentProofs
+      .filter((p) => p.claimedAmountPkr > 0 && p.paymentMethod !== PaymentMethod.CASH_AT_GROUND)
+      .map((p) => ({
+        proofId: p.id,
+        payerRef: p.payerRef,
+        payerClubName: p.payerClubName,
+        paidAmountPkr: p.claimedAmountPkr,
+      }));
+
+    const quote = calculateCancellationQuote({
+      bookingStatus: booking.status as BookingStatus,
+      cancelledBy: BookingCancelledBy.PARTNER,
+      totalPricePkr: booking.totalPricePkr,
+      slotStart: booking.slotStart,
+      now: new Date(),
+      paidProofs,
+      challengerPayerRef: shares?.[0]?.payerRef ?? null,
+    });
+
+    return {
+      bookingId: booking.id,
+      bookingCode: booking.bookingCode,
+      status: booking.status,
+      slotStart: booking.slotStart,
+      totalPricePkr: booking.totalPricePkr,
+      ...quote,
+    };
+  }
+
   async cancelPartnerBooking(
     apiClientId: string,
     bookingId: string,
@@ -847,6 +965,7 @@ export class BookingsUseCase {
               in: [ProofVerificationStatus.PENDING, ProofVerificationStatus.VERIFIED],
             },
           },
+          orderBy: { createdAt: 'asc' },
         },
       },
     });
@@ -856,6 +975,29 @@ export class BookingsUseCase {
 
     const now = new Date();
     const reasonTrimmed = input.reason.trim();
+    const shares = Array.isArray(booking.paymentSharesJson)
+      ? (booking.paymentSharesJson as unknown as BookingPaymentShare[])
+      : null;
+
+    const paidProofs = booking.paymentProofs
+      .filter((p) => p.claimedAmountPkr > 0 && p.paymentMethod !== PaymentMethod.CASH_AT_GROUND)
+      .map((p) => ({
+        proofId: p.id,
+        payerRef: p.payerRef,
+        payerClubName: p.payerClubName,
+        paidAmountPkr: p.claimedAmountPkr,
+      }));
+
+    // Option A fee split (0% >= 24h or unconfirmed; 20% < 24h confirmed split 50/50 + odd PKR 1 to challenger)
+    const quote = calculateCancellationQuote({
+      bookingStatus: booking.status as BookingStatus,
+      cancelledBy: BookingCancelledBy.PARTNER,
+      totalPricePkr: booking.totalPricePkr,
+      slotStart: booking.slotStart,
+      now,
+      paidProofs,
+      challengerPayerRef: shares?.[0]?.payerRef ?? null,
+    });
 
     const { updated, refundsCreatedCount } = await this.prisma.$transaction(async (tx) => {
       // Atomic conditional transition eliminates approve/cancel race (Audit R4)
@@ -895,25 +1037,24 @@ export class BookingsUseCase {
         data: { settlementStatus: CommissionSettlementStatus.VOIDED },
       });
 
-      // Create pending refund entries for any club that already paid/submitted non-cash money (Audit GA-4)
+      // Create per-payer refund entries applying exact Option A fee breakdown (Audit F-02)
       let refundsCreated = 0;
-      for (const proof of booking.paymentProofs) {
-        if (proof.claimedAmountPkr > 0 && proof.paymentMethod !== PaymentMethod.CASH_AT_GROUND) {
-          await tx.bookingRefund.create({
-            data: {
-              bookingId: booking.id,
-              proofId: proof.id,
-              payerRef: proof.payerRef,
-              payerClubName: proof.payerClubName,
-              amountPkr: proof.claimedAmountPkr,
-              cancellationFeePkr: 0,
-              netRefundPkr: proof.claimedAmountPkr,
-              status: RefundStatus.PENDING,
-              reason: `Partner cancelled booking: ${reasonTrimmed}`,
-            },
-          });
-          refundsCreated += 1;
-        }
+      for (const shareRefund of quote.perPayerBreakdown) {
+        await tx.bookingRefund.create({
+          data: {
+            bookingId: booking.id,
+            proofId: shareRefund.proofId,
+            payerRef: shareRefund.payerRef,
+            payerClubName: shareRefund.payerClubName,
+            amountPkr: shareRefund.paidAmountPkr,
+            cancellationFeePkr: shareRefund.cancellationFeePkr,
+            netRefundPkr: shareRefund.netRefundPkr,
+            status: shareRefund.netRefundPkr === 0 ? RefundStatus.COMPLETED : RefundStatus.PENDING,
+            completedAt: shareRefund.netRefundPkr === 0 ? now : null,
+            reason: `Partner cancelled booking (${quote.policyCode}): ${reasonTrimmed}`,
+          },
+        });
+        refundsCreated += 1;
       }
 
       // Notify Ground Owner if booking had already reached pending/confirmed
@@ -930,8 +1071,9 @@ export class BookingsUseCase {
                 '',
                 `Booking ${booking.bookingCode} at ${booking.ground.name} has been cancelled by the customer/partner.`,
                 `Reason: ${reasonTrimmed}`,
+                `Policy: ${quote.policyCode} | Cancellation Fee: PKR ${quote.totalCancellationFeePkr} | Net Refund Due: PKR ${quote.totalNetRefundPkr}`,
                 refundsCreated > 0
-                  ? `${refundsCreated} pending refund item(s) have been logged in your Owner Portal Refunds queue.`
+                  ? `${refundsCreated} refund item(s) have been logged in your Owner Portal Refunds queue.`
                   : 'No refund action is required.',
               ].join('\n'),
             },
@@ -954,6 +1096,10 @@ export class BookingsUseCase {
             cancelledByActor: input.actor ?? null,
             cancellationReason: reasonTrimmed,
             cancelledAt: now.toISOString(),
+            cancellationPolicyCode: quote.policyCode,
+            totalCancellationFeePkr: quote.totalCancellationFeePkr,
+            totalNetRefundPkr: quote.totalNetRefundPkr,
+            perPayerRefunds: quote.perPayerBreakdown as unknown as Prisma.InputJsonValue,
             refundsCreatedCount: refundsCreated,
             timestamp: now.toISOString(),
           },
@@ -972,6 +1118,10 @@ export class BookingsUseCase {
       cancelledByActor: input.actor ?? null,
       cancellationReason: updated.cancellationReason,
       cancelledAt: updated.cancelledAt,
+      cancellationPolicyCode: quote.policyCode,
+      totalCancellationFeePkr: quote.totalCancellationFeePkr,
+      totalNetRefundPkr: quote.totalNetRefundPkr,
+      perPayerRefunds: quote.perPayerBreakdown,
       refundsCreatedCount,
     };
   }

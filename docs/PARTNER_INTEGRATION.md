@@ -20,9 +20,11 @@ Import [criceco-grounds.postman_collection.json](./criceco-grounds.postman_colle
 - **Partner Headers (required on `/integration/bookings/*`):**
   - `X-Client-Id`: `criceco-mobile-app`
   - `X-API-Key`: `ce_live_...` (store only in Supabase Edge Function secrets; never in Flutter client code)
+- **Booking Window Guardrails (Partner Holds):** `POST /integration/bookings/hold` enforces a maximum **60-day booking horizon** and a minimum **5-hour same-day lead time** before match start.
+- **Immutable Per-Club Shares:** When `paymentShares` is supplied at hold time, exact `expectedBalancePkr` per club is locked server-side (`sum(advance + balance) = totalPricePkr`, odd PKR 1 to `paymentShares[0]`) and strictly validated when the Ground Owner collects each club's match-day balance.
 - **Idempotency (`Idempotency-Key` header, optional, up to 128 chars):**
   - Supported on `POST /integration/bookings/hold`, `POST /integration/bookings/{id}/submit-payment`, and `POST /integration/bookings/{id}/cancel`.
-  - Retrying with the same key and identical payload replays the exact original response (24h TTL). Reusing a key with a different payload returns `409 IDEMPOTENCY_CONFLICT`.
+  - Uses an **atomic claim-before-execute database lock** so concurrent retries never double-execute. Retrying with the same key and identical payload replays the exact original response (24h TTL); reusing a key with a different payload returns `409 IDEMPOTENCY_CONFLICT`.
 - **Credential Rotation:** Admins can rotate `X-API-Key` and `Signing Secret` in-place (`/admin/api-clients/{id}/rotate`) with a 24-hour grace window on the previous API key without losing access to existing bookings.
 - **Rate Limits:** All endpoints emit `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset`. Exceeding limits returns `429 RATE_LIMITED` with `Retry-After`.
 - **Security Isolation:** Unauthenticated `/public/bookings/*` routes reject any partner-created (`source = criceco_app`) booking with `403 FORBIDDEN`.
@@ -88,7 +90,8 @@ On a 2-club split booking, call this once per club with each club's `payerRef`, 
 ### Step E — Poll Status, Refunds & Cancel
 - **Poll by Booking ID:** `GET /integration/bookings/{bookingId}` — returns `status`, `paymentStatus`, `approvalDeadline`, `createdAt`, `holdActor`, `cancelledBy` (`partner | owner | admin`), `cancelledByActor`, `cancelledAt`, `latestProof`, full `payments[]`, and full `refunds[]`.
 - **Poll by CricEco Match Ref:** `GET /integration/bookings/by-external-ref/{externalRefId}` — deterministically prefers an active booking first, then newest `createdAt`.
-- **Cancel Booking:** `POST /integration/bookings/{bookingId}/cancel` with `{ "reason": "Match rescheduled", "actor": { "name": "Hamza Khan", "role": "club_owner", "clubName": "Model Town CC" } }` — releases slot, voids pending proofs (freeing TIDs) & commission, queues `pending` refunds for paid clubs, and emits `booking.cancelled` with `cancelledBy: "partner"`.
+- **Preview Cancellation Fee Quote:** `GET /integration/bookings/{bookingId}/cancel-quote` — returns exact server-computed Option A policy quote (`0%` fee for `>= 24h` before match start or unconfirmed holds; `20%` of total price capped at paid advance, split 50/50 with odd PKR 1 to `paymentShares[0]`, if partner cancels a `confirmed` booking `< 24h` before match start). Owner/admin cancellations always carry `0%` fee.
+- **Cancel Booking:** `POST /integration/bookings/{bookingId}/cancel` with `{ "reason": "Match rescheduled", "actor": { "name": "Hamza Khan", "role": "club_owner", "clubName": "Model Town CC" } }` — applies the exact Option A fee quote, releases slot, voids pending proofs (freeing TIDs) & commission, queues per-club refunds with exact `cancellationFeePkr` + `netRefundPkr`, and emits `booking.cancelled` with `cancelledBy: "partner"` and `perPayerRefunds[]`.
 
 ---
 

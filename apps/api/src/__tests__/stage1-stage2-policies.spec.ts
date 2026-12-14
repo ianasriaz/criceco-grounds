@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { PaymentMethod, PaymentPolicyType } from '@criceco/shared';
+import { BookingCancelledBy, BookingStatus, PaymentMethod, PaymentPolicyType } from '@criceco/shared';
+import {
+  calculateCancellationQuote,
+  splitPkrWithChallengerOddRupee,
+} from '../domain/policies/cancellation-fee.policy';
 import { PaymentStrategyRegistry } from '../domain/policies/payment-strategies.policy';
 import {
   decryptWebhookSecret,
@@ -69,5 +73,61 @@ describe('Stage 1 & Stage 2 Domain & Security Primitives', () => {
       '550e8400-e29b-41d4-a716-446655440000',
     );
     expect(() => pipe.transform('not-a-uuid')).toThrow(/must be a valid UUID/i);
+  });
+
+  it('computes Option A cancellation fee split (0% >=24h, 20% <24h split 50/50 + odd PKR 1 to challenger)', () => {
+    const now = new Date('2026-12-20T10:00:00.000Z');
+    const paidProofs = [
+      { proofId: 'p2', payerRef: 'club_b', payerClubName: 'Gulberg XI', paidAmountPkr: 2500 },
+      { proofId: 'p1', payerRef: 'club_a', payerClubName: 'Model Town CC', paidAmountPkr: 2501 },
+    ];
+
+    // Confirmed, partner cancels 12h before match (<24h): 20% of 15,005 = 3,001 -> challenger 1,501, opponent 1,500
+    const lateQuote = calculateCancellationQuote({
+      bookingStatus: BookingStatus.CONFIRMED,
+      cancelledBy: BookingCancelledBy.PARTNER,
+      totalPricePkr: 15005,
+      slotStart: new Date(now.getTime() + 12 * 60 * 60 * 1000),
+      now,
+      paidProofs,
+      challengerPayerRef: 'club_a',
+    });
+    expect(lateQuote.policyCode).toBe('LATE_CANCEL_20PCT_UNDER_24H');
+    expect(lateQuote.totalCancellationFeePkr).toBe(3001);
+    expect(lateQuote.perPayerBreakdown[0].payerRef).toBe('club_a');
+    expect(lateQuote.perPayerBreakdown[0].cancellationFeePkr).toBe(1501);
+    expect(lateQuote.perPayerBreakdown[0].netRefundPkr).toBe(1000);
+    expect(lateQuote.perPayerBreakdown[1].payerRef).toBe('club_b');
+    expect(lateQuote.perPayerBreakdown[1].cancellationFeePkr).toBe(1500);
+    expect(lateQuote.perPayerBreakdown[1].netRefundPkr).toBe(1000);
+
+    // Confirmed, partner cancels 30h before match (>=24h): 0% fee
+    const earlyQuote = calculateCancellationQuote({
+      bookingStatus: BookingStatus.CONFIRMED,
+      cancelledBy: BookingCancelledBy.PARTNER,
+      totalPricePkr: 15005,
+      slotStart: new Date(now.getTime() + 30 * 60 * 60 * 1000),
+      now,
+      paidProofs,
+      challengerPayerRef: 'club_a',
+    });
+    expect(earlyQuote.totalCancellationFeePkr).toBe(0);
+    expect(earlyQuote.totalNetRefundPkr).toBe(5001);
+
+    // Owner cancels <24h before match: 0% fee (full refund)
+    const ownerCancelQuote = calculateCancellationQuote({
+      bookingStatus: BookingStatus.CONFIRMED,
+      cancelledBy: BookingCancelledBy.OWNER,
+      totalPricePkr: 15005,
+      slotStart: new Date(now.getTime() + 4 * 60 * 60 * 1000),
+      now,
+      paidProofs,
+      challengerPayerRef: 'club_a',
+    });
+    expect(ownerCancelQuote.policyCode).toBe('OWNER_OR_ADMIN_ZERO_FEE');
+    expect(ownerCancelQuote.totalCancellationFeePkr).toBe(0);
+
+    // Odd-rupee balance share helper
+    expect(splitPkrWithChallengerOddRupee(13999, 2)).toEqual([7000, 6999]);
   });
 });

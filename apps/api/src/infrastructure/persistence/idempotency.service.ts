@@ -8,6 +8,18 @@ import {
 import { PrismaService } from './prisma.service';
 
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+const IN_FLIGHT_WAIT_ATTEMPTS = 15;
+const IN_FLIGHT_WAIT_MS = 150;
+
+function isUniqueViolation(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as Record<string, unknown>;
+  if (rec.code === 'P2002' || rec.code === '23505') return true;
+  if (typeof rec.message === 'string' && rec.message.includes('idempotency_keys_scope_key_uniq')) {
+    return true;
+  }
+  return false;
+}
 
 @Injectable()
 export class IdempotencyService {
@@ -19,9 +31,12 @@ export class IdempotencyService {
   }
 
   /**
-   * Executes an operation with idempotency protection when `idempotencyKey` is supplied.
-   * Identical retries return the exact cached JSON response without re-running side effects.
-   * Reusing the same key with a different payload throws 409 IDEMPOTENCY_CONFLICT.
+   * Concurrency-safe atomic claim-before-execute idempotency (closes Audit F-01):
+   * 1. Atomically claims (scope, idempotencyKey) via INSERT with status='processing'.
+   *    PostgreSQL's unique index guarantees only ONE concurrent request executes `run()`.
+   * 2. Concurrent twins hitting P2002 verify requestHash, wait briefly for completion,
+   *    and return the exact cached response without executing side effects twice.
+   * 3. If `run()` throws, the processing lock row is released so retries can proceed.
    */
   async execute<T>(params: {
     scope: string;
@@ -40,42 +55,78 @@ export class IdempotencyService {
 
     const requestHash = this.hashPayload(params.payload);
     const now = new Date();
+    const expiresAt = new Date(now.getTime() + IDEMPOTENCY_TTL_MS);
 
-    const existing = await this.prisma.idempotencyKey.findUnique({
-      where: { scope_idempotencyKey: { scope: params.scope, idempotencyKey: key } },
-    });
-
-    if (existing && existing.expiresAt > now) {
-      if (existing.requestHash !== requestHash) {
-        throw new IdempotencyConflictError();
-      }
-      return existing.responseJson as unknown as T;
-    }
-
-    const result = await params.run();
-
-    try {
-      await this.prisma.idempotencyKey.upsert({
-        where: { scope_idempotencyKey: { scope: params.scope, idempotencyKey: key } },
-        update: {
-          requestHash,
-          statusCode: params.statusCode ?? 201,
-          responseJson: result as unknown as Prisma.InputJsonValue,
-          expiresAt: new Date(Date.now() + IDEMPOTENCY_TTL_MS),
+    // Clean out an expired row with this exact key if one exists before claiming
+    await this.prisma.idempotencyKey
+      .deleteMany({
+        where: {
+          scope: params.scope,
+          idempotencyKey: key,
+          expiresAt: { lte: now },
         },
-        create: {
+      })
+      .catch(() => undefined);
+
+    let claimedId: string | null = null;
+    try {
+      const created = await this.prisma.idempotencyKey.create({
+        data: {
           scope: params.scope,
           idempotencyKey: key,
           requestHash,
+          status: 'processing',
+          statusCode: params.statusCode ?? 201,
+          responseJson: {} as Prisma.InputJsonValue,
+          expiresAt,
+        },
+        select: { id: true },
+      });
+      claimedId = created.id;
+    } catch (err) {
+      if (!isUniqueViolation(err)) {
+        throw err;
+      }
+
+      // Another request already claimed or completed this key
+      for (let attempt = 0; attempt < IN_FLIGHT_WAIT_ATTEMPTS; attempt++) {
+        const existing = await this.prisma.idempotencyKey.findUnique({
+          where: { scope_idempotencyKey: { scope: params.scope, idempotencyKey: key } },
+        });
+        if (!existing) {
+          // The original holder failed and released the lock; retry claim once via recursive call
+          return this.execute(params);
+        }
+        if (existing.requestHash !== requestHash) {
+          throw new IdempotencyConflictError();
+        }
+        if (existing.status === 'completed') {
+          return existing.responseJson as unknown as T;
+        }
+        await new Promise((resolve) => setTimeout(resolve, IN_FLIGHT_WAIT_MS));
+      }
+
+      throw new IdempotencyConflictError(
+        'A request with this Idempotency-Key is currently in progress. Please retry shortly.',
+      );
+    }
+
+    try {
+      const result = await params.run();
+      await this.prisma.idempotencyKey.update({
+        where: { id: claimedId },
+        data: {
+          status: 'completed',
           statusCode: params.statusCode ?? 201,
           responseJson: result as unknown as Prisma.InputJsonValue,
           expiresAt: new Date(Date.now() + IDEMPOTENCY_TTL_MS),
         },
       });
-    } catch {
-      // Non-fatal if a concurrent identical retry raced to save the same idempotency row
+      return result;
+    } catch (err) {
+      // Release lock row on failure so subsequent retries are not stuck
+      await this.prisma.idempotencyKey.delete({ where: { id: claimedId } }).catch(() => undefined);
+      throw err;
     }
-
-    return result;
   }
 }

@@ -825,8 +825,10 @@ export class OwnerBookingsUseCase {
   }
 
   /**
-   * Collects remaining match-day balance (supports both full collection and per-club partial collection).
-   * Closes Audit GA-3 & emits booking.balance_collected + booking.completed webhooks.
+   * Collects remaining match-day balance with server-side per-club share enforcement (Audit F-06).
+   * - On multi-payer bookings with immutable paymentShares: validates exact remaining balance share per payerRef.
+   * - When collecting full remaining balance without payerRef: automatically records each remaining club's exact share.
+   * - Emits booking.balance_collected (+ booking.completed when balance reaches 0).
    */
   async collectBalance(
     principal: AuthenticatedPrincipal,
@@ -836,7 +838,15 @@ export class OwnerBookingsUseCase {
     const owner = await this.ownerGrounds.resolveOwner(principal);
     const booking = await this.prisma.booking.findUnique({
       where: { id: bookingId },
-      include: { ground: true },
+      include: {
+        ground: true,
+        paymentProofs: {
+          where: {
+            paymentStage: PaymentStage.BALANCE,
+            verificationStatus: ProofVerificationStatus.VERIFIED,
+          },
+        },
+      },
     });
     if (!booking) throw new EntityNotFoundError('Booking not found.');
     if (booking.ground.ownerId !== owner.id) {
@@ -848,20 +858,105 @@ export class OwnerBookingsUseCase {
     ) {
       throw new ValidationDomainError('Balance can only be collected on confirmed bookings.');
     }
-
-    const now = new Date();
-    const amountToCollect =
-      input.amountPkr !== undefined
-        ? Math.min(booking.balanceDuePkr, input.amountPkr)
-        : booking.balanceDuePkr;
-
-    if (amountToCollect <= 0 && booking.balanceDuePkr > 0) {
-      throw new ValidationDomainError('Collection amount must be greater than 0 PKR.');
+    if (booking.balanceDuePkr <= 0) {
+      throw new ValidationDomainError('No remaining balance is due on this booking.');
     }
 
+    const now = new Date();
+    const shares = Array.isArray(booking.paymentSharesJson)
+      ? (booking.paymentSharesJson as unknown as BookingPaymentShare[])
+      : null;
+
+    const collectedByPayer = new Map<string, number>();
+    for (const bp of booking.paymentProofs) {
+      if (bp.payerRef) {
+        const k = bp.payerRef.trim().toLowerCase();
+        collectedByPayer.set(k, (collectedByPayer.get(k) ?? 0) + bp.claimedAmountPkr);
+      }
+    }
+
+    const entriesToRecord: Array<{
+      payerRef: string | null;
+      payerClubName: string | null;
+      amountPkr: number;
+    }> = [];
+
+    if (booking.expectedPayersCount > 1 && shares && shares.length > 0) {
+      if (input.payerRef?.trim()) {
+        const normRef = input.payerRef.trim().toLowerCase();
+        const matchedShare = shares.find((s) => s.payerRef.trim().toLowerCase() === normRef);
+        if (!matchedShare) {
+          throw new ValidationDomainError(
+            `payerRef "${input.payerRef}" does not match any agreed club share on this booking.`,
+          );
+        }
+        const agreedBalance = matchedShare.expectedBalancePkr ?? 0;
+        const alreadyPaid = collectedByPayer.get(normRef) ?? 0;
+        const exactRemaining = Math.max(0, agreedBalance - alreadyPaid);
+        if (exactRemaining === 0) {
+          throw new ValidationDomainError(
+            `Remaining match-day balance for ${matchedShare.clubName} has already been collected.`,
+          );
+        }
+        if (input.amountPkr !== undefined && input.amountPkr !== exactRemaining) {
+          throw new ValidationDomainError(
+            `Exact agreed remaining balance share for ${matchedShare.clubName} is PKR ${exactRemaining.toLocaleString('en-PK')} (received PKR ${input.amountPkr.toLocaleString('en-PK')}).`,
+          );
+        }
+        entriesToRecord.push({
+          payerRef: matchedShare.payerRef,
+          payerClubName: input.payerClubName?.trim() || matchedShare.clubName,
+          amountPkr: exactRemaining,
+        });
+      } else {
+        // Full balance collection on a split booking: only accept full remaining amount (or omitted)
+        if (input.amountPkr !== undefined && input.amountPkr !== booking.balanceDuePkr) {
+          throw new ValidationDomainError(
+            `Specify payerRef to collect a single club's balance share, or omit amountPkr to collect the full remaining balance (PKR ${booking.balanceDuePkr.toLocaleString('en-PK')}).`,
+          );
+        }
+        for (const share of shares) {
+          const normRef = share.payerRef.trim().toLowerCase();
+          const remaining = Math.max(
+            0,
+            (share.expectedBalancePkr ?? 0) - (collectedByPayer.get(normRef) ?? 0),
+          );
+          if (remaining > 0) {
+            entriesToRecord.push({
+              payerRef: share.payerRef,
+              payerClubName: share.clubName,
+              amountPkr: remaining,
+            });
+          }
+        }
+        // Fallback if shares had 0 balance configured
+        if (entriesToRecord.length === 0) {
+          entriesToRecord.push({
+            payerRef: null,
+            payerClubName: null,
+            amountPkr: booking.balanceDuePkr,
+          });
+        }
+      }
+    } else {
+      const amountToCollect =
+        input.amountPkr !== undefined
+          ? Math.min(booking.balanceDuePkr, input.amountPkr)
+          : booking.balanceDuePkr;
+      if (amountToCollect <= 0) {
+        throw new ValidationDomainError('Collection amount must be greater than 0 PKR.');
+      }
+      entriesToRecord.push({
+        payerRef: input.payerRef?.trim() || null,
+        payerClubName: input.payerClubName?.trim() || null,
+        amountPkr: amountToCollect,
+      });
+    }
+
+    const totalCollectedNow = entriesToRecord.reduce((s, e) => s + e.amountPkr, 0);
     const nextVerifiedPaid = Math.min(
       booking.totalPricePkr,
-      booking.verifiedPaidPkr + amountToCollect,
+      booking.verifiedPaidPkr + totalCollectedNow,
     );
     const nextBalanceDue = Math.max(0, booking.totalPricePkr - nextVerifiedPaid);
     const isNowCompleted = nextBalanceDue === 0;
@@ -871,15 +966,15 @@ export class OwnerBookingsUseCase {
     const nextStatus = isNowCompleted ? BookingStatus.COMPLETED : booking.status;
 
     const updated = await this.prisma.$transaction(async (tx) => {
-      if (amountToCollect > 0) {
+      for (const entry of entriesToRecord) {
         await tx.bookingPaymentProof.create({
           data: {
             bookingId: booking.id,
-            payerRef: input.payerRef?.trim() || null,
-            payerClubName: input.payerClubName?.trim() || null,
+            payerRef: entry.payerRef,
+            payerClubName: entry.payerClubName,
             paymentStage: PaymentStage.BALANCE,
             paymentMethod: input.paymentMethod ?? PaymentMethod.CASH_AT_GROUND,
-            claimedAmountPkr: amountToCollect,
+            claimedAmountPkr: entry.amountPkr,
             verificationStatus: ProofVerificationStatus.VERIFIED,
             verifiedByOwnerSub: principal.sub,
             verifiedAt: now,
@@ -903,27 +998,29 @@ export class OwnerBookingsUseCase {
       });
 
       if (booking.apiClientId) {
-        await tx.outboxEvent.create({
-          data: {
-            eventType: 'booking.balance_collected',
-            targetType: 'webhook',
-            apiClientId: booking.apiClientId,
-            payloadJson: {
-              event: 'booking.balance_collected',
-              bookingId: booking.id,
-              bookingCode: booking.bookingCode,
-              externalRefId: booking.externalRefId,
-              payerRef: input.payerRef?.trim() || null,
-              payerClubName: input.payerClubName?.trim() || null,
-              collectedAmountPkr: amountToCollect,
-              verifiedPaidPkr: nextVerifiedPaid,
-              balanceDuePkr: nextBalanceDue,
-              paymentStatus: nextPaymentStatus,
-              status: nextStatus,
-              timestamp: now.toISOString(),
+        for (const entry of entriesToRecord) {
+          await tx.outboxEvent.create({
+            data: {
+              eventType: 'booking.balance_collected',
+              targetType: 'webhook',
+              apiClientId: booking.apiClientId,
+              payloadJson: {
+                event: 'booking.balance_collected',
+                bookingId: booking.id,
+                bookingCode: booking.bookingCode,
+                externalRefId: booking.externalRefId,
+                payerRef: entry.payerRef,
+                payerClubName: entry.payerClubName,
+                collectedAmountPkr: entry.amountPkr,
+                verifiedPaidPkr: nextVerifiedPaid,
+                balanceDuePkr: nextBalanceDue,
+                paymentStatus: nextPaymentStatus,
+                status: nextStatus,
+                timestamp: now.toISOString(),
+              },
             },
-          },
-        });
+          });
+        }
 
         if (isNowCompleted && booking.status !== BookingStatus.COMPLETED) {
           await tx.outboxEvent.create({
@@ -955,8 +1052,9 @@ export class OwnerBookingsUseCase {
       bookingCode: updated.bookingCode,
       status: updated.status,
       paymentStatus: updated.paymentStatus,
-      collectedAmountPkr: amountToCollect,
-      payerRef: input.payerRef?.trim() || null,
+      collectedAmountPkr: totalCollectedNow,
+      collectedEntries: entriesToRecord,
+      payerRef: entriesToRecord.length === 1 ? entriesToRecord[0].payerRef : null,
       verifiedPaidPkr: updated.verifiedPaidPkr,
       balanceDuePkr: updated.balanceDuePkr,
     };

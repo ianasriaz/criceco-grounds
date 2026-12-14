@@ -125,6 +125,18 @@ export class PartnerIntegrationController {
     });
   }
 
+  @Get(':id/cancel-quote')
+  @ApiOperation({
+    summary:
+      'Preview exact per-club cancellation fee and net refund (Option A: 0% >= 24h, 20% split 50/50 + odd PKR 1 to challenger < 24h on confirmed bookings)',
+  })
+  async cancelQuote(
+    @Req() req: PartnerAuthenticatedRequest,
+    @Param('id', new UuidParamPipe('bookingId')) bookingId: string,
+  ) {
+    return this.bookingsUseCase.getPartnerCancelQuote(req.partnerClient!.id, bookingId);
+  }
+
   @Post(':id/cancel')
   @ApiHeader({
     name: 'Idempotency-Key',
