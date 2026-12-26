@@ -54,6 +54,17 @@ jobs:
           docker push $ECR_REGISTRY/$ECR_REPO:latest
       - name: Deploy ECS Fargate Service
         run: |
+          SVC_STATUS=$(aws ecs describe-services \
+            --cluster criceco-grounds-dev-cluster \
+            --services criceco-grounds-dev-api \
+            --region us-east-1 \
+            --query "services[0].status" \
+            --output text 2>/dev/null || echo "NONE")
+          if [ "$SVC_STATUS" != "ACTIVE" ]; then
+            echo "ECS service criceco-grounds-dev-api is currently stopped (status=$SVC_STATUS)."
+            echo "Docker image has been pushed to ECR and will be used automatically on the next 'npm run aws:start'."
+            exit 0
+          fi
           aws ecs update-service \
             --cluster criceco-grounds-dev-cluster \
             --service criceco-grounds-dev-api \

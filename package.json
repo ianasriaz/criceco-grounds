@@ -25,6 +25,8 @@
     "aws:db:start": "aws rds start-db-instance --db-instance-identifier criceco-grounds-dev --region us-east-1 --profile criceco",
     "aws:db:status": "aws rds describe-db-instances --db-instance-identifier criceco-grounds-dev --region us-east-1 --profile criceco --query \"DBInstances[0].{Status:DBInstanceStatus,Endpoint:Endpoint.Address,Port:Endpoint.Port,Class:DBInstanceClass}\"",
     "aws:pause": "powershell -ExecutionPolicy Bypass -File scripts/aws-pause.ps1",
-    "aws:resume": "powershell -ExecutionPolicy Bypass -File scripts/aws-resume.ps1"
+    "aws:resume": "powershell -ExecutionPolicy Bypass -File scripts/aws-resume.ps1",
+    "aws:stop": "powershell -ExecutionPolicy Bypass -File scripts/aws-stop.ps1",
+    "aws:start": "powershell -ExecutionPolicy Bypass -File scripts/aws-start.ps1"
   }
 }

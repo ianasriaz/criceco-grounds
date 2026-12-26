@@ -6,7 +6,7 @@ if (!process.env.DATABASE_URL && process.env.DB_CREDENTIALS_JSON) {
     const creds = JSON.parse(process.env.DB_CREDENTIALS_JSON);
     const user = encodeURIComponent(creds.username);
     const pass = encodeURIComponent(creds.password);
-    const host = creds.host;
+    const host = process.env.DB_HOST || creds.host;
     const port = creds.port ?? 5432;
     const db = creds.dbname ?? 'criceco_grounds';
     process.env.DATABASE_URL = `postgresql://${user}:${pass}@${host}:${port}/${db}?sslmode=require`;
